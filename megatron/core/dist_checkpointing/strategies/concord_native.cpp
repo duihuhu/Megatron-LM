@@ -5315,6 +5315,8 @@ private:
 // ---------------------------------------------------------------------------
 PYBIND11_MODULE(concord_native, m) {
     py::class_<ConcordNative>(m, "ConcordNative")
+        .def_static("async_save_gil_safe", []() { return true; },
+                    "Native save waits release the GIL for complete async checkpointing")
         .def(py::init<const std::string&, int, int>(), py::arg("poa_file_path"),
              py::arg("k") = -1, py::arg("m") = -1)
         .def(py::init<int, int, int>(), py::arg("n"), py::arg("k") = -1, py::arg("m") = -1)
@@ -5349,11 +5351,11 @@ PYBIND11_MODULE(concord_native, m) {
 
         // Buffer registration
         .def("register_buffer", &ConcordNative::register_buffer,
-             py::arg("addr"), py::arg("size"))
+             py::arg("addr"), py::arg("size"), py::call_guard<py::gil_scoped_release>())
         .def("register_recovery_buffer", &ConcordNative::register_recovery_buffer,
-             py::arg("addr"), py::arg("size"))
+             py::arg("addr"), py::arg("size"), py::call_guard<py::gil_scoped_release>())
         .def("unregister_buffer", &ConcordNative::unregister_buffer,
-             py::arg("addr"))
+             py::arg("addr"), py::call_guard<py::gil_scoped_release>())
         .def("clear_recovery_buffers", &ConcordNative::clear_recovery_buffers)
 
         // GDR capability
@@ -5549,5 +5551,6 @@ PYBIND11_MODULE(concord_native, m) {
         .def("inc_pause_async_p2p", &ConcordNative::inc_pause_async_p2p)
         .def("dec_pause_async_p2p", &ConcordNative::dec_pause_async_p2p)
         .def("start_mirror_worker", &ConcordNative::start_mirror_worker)
-        .def("wait_mirror_completion", &ConcordNative::wait_mirror_completion);
+        .def("wait_mirror_completion", &ConcordNative::wait_mirror_completion,
+             py::call_guard<py::gil_scoped_release>());
 }

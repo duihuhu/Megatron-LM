@@ -2625,8 +2625,10 @@ private:
             }
             
             if (task.p2p_own_write_addr != 0 && task.p2p_partner_write_addr != 0 && task.parity_addr != 0) {
-                // Release parity buffer after XOR (single-node recovery loads via this path too)
-                if (task.parity_addr != 0 && task.parity_is_pooled) {
+                // Save parity stays live until P2P copies/sends it. Releasing it
+                // here lets the producer overwrite it before either consumer.
+                // Retain the existing single-node recovery scratch lifecycle.
+                if (is_load_mode_ && task.parity_addr != 0 && task.parity_is_pooled) {
                     std::lock_guard<std::mutex> lock(release_queue_mutex_);
                     parity_buffers_to_release_.push(task.parity_addr);
                 }
@@ -2684,7 +2686,9 @@ private:
                 encoding_buffers_to_release_.push(task.local_encoding_addr);
                 
                 // HW2 receive-ring slots have a separate lifecycle from pooled encoding buffers.
-                if (task.remote_encoding_addr != 0) {
+                // Save receives point into persistent, offset-addressed buffers;
+                // they are not scratch entries in the free encoding pool.
+                if (is_load_mode_ && task.remote_encoding_addr != 0) {
                     if (is_two_failures_load_mode_) {
                         two_failure_recv_buffers_to_release_.push(task.remote_encoding_addr);
                     } else {
@@ -3999,6 +4003,13 @@ public:
         }
     }
 
+    void check_save_error() {
+        if (save_pipeline_error_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(save_pipeline_error_mutex_);
+            throw std::runtime_error("ECCheck save pipeline failed: " + save_pipeline_error_message_);
+        }
+    }
+
     void wait_for_encoding_completion() {
         if (is_two_failures_load_mode_) {
             // Two-failure mode: wait for save-path workers (encoder threads,
@@ -4228,6 +4239,13 @@ public:
                                           bool remote_is_zero_tail = false,
                                           bool p2p_data_is_zero_tail = false,
                                           size_t p2p_data_size = 0) {
+        // Publish buffer ownership before workers can consume the task.
+        if (data_addr != 0 && size != 0) {
+            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
+            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
+                data_buffer_states_[data_addr] = {false, false};
+            }
+        }
         size_t sequence_id = 0;
         if (data_addr != 0 || size != 0) {
             save_cycle_active_.store(true, std::memory_order_release);
@@ -4242,12 +4260,6 @@ public:
         }
         encoding_tasks_1_cv_.notify_one();
         
-        if (data_addr != 0 && size != 0) {
-            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
-            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
-                data_buffer_states_[data_addr] = {false, false};
-            }
-        }
     }
     
     void submit_data_for_encoding_thread2(uintptr_t data_addr, size_t size,
@@ -4258,6 +4270,13 @@ public:
                                           bool remote_is_zero_tail = false,
                                           bool p2p_data_is_zero_tail = false,
                                           size_t p2p_data_size = 0) {
+        // Publish buffer ownership before workers can consume the task.
+        if (data_addr != 0 && size != 0) {
+            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
+            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
+                data_buffer_states_[data_addr] = {false, false};
+            }
+        }
         size_t sequence_id = 0;
         if (data_addr != 0 || size != 0) {
             save_cycle_active_.store(true, std::memory_order_release);
@@ -4272,12 +4291,6 @@ public:
         }
         encoding_tasks_2_cv_.notify_one();
 
-        if (data_addr != 0 && size != 0) {
-            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
-            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
-                data_buffer_states_[data_addr] = {false, false};
-            }
-        }
     }
     
     std::vector<uintptr_t> get_data_buffers_to_release() {
@@ -5682,9 +5695,9 @@ public:
         }
         if (len == 0) return;
         void* xor_array[3] = {
-            reinterpret_cast<void*>(job.dst + off),
             reinterpret_cast<void*>(job.src1 + off),
             reinterpret_cast<void*>(job.src2 + off),
+            reinterpret_cast<void*>(job.dst + off),
         };
         xor_gen(3, static_cast<int>(len), xor_array);
     }
@@ -7074,6 +7087,9 @@ PYBIND11_MODULE(eccheck_native, m) {
     
     // Class definition
     pybind11::class_<ECCHECKNative>(m, "ECCHECKNative")
+        .def_static("async_save_gil_safe", []() { return true; })
+        .def("check_save_error", &ECCHECKNative::check_save_error,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // NCCL constructor (with optional rank_in_group for multi-rank)
         .def(pybind11::init<int, int, int, const std::vector<uint8_t>&, const std::vector<uint8_t>&, const std::vector<uint8_t>&, const std::vector<uint8_t>&, int, int>(),
              pybind11::arg("rank"), pybind11::arg("world_size"), pybind11::arg("paired_rank"),
@@ -7100,7 +7116,8 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("use_rdma") = false, pybind11::arg("rank_in_group") = -1,
              pybind11::arg("p2p_partner_rank") = -1)
         .def("set_buffer_addresses", &ECCHECKNative::set_buffer_addresses)
-        .def("reset_encoding_completion_flags", &ECCHECKNative::reset_encoding_completion_flags)
+        .def("reset_encoding_completion_flags", &ECCHECKNative::reset_encoding_completion_flags,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait_for_encoding_completion", &ECCHECKNative::wait_for_encoding_completion,
              pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait_for_two_failure_chunk_completion",
@@ -7121,7 +7138,8 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("local_is_zero_tail") = false,
              pybind11::arg("remote_is_zero_tail") = false,
              pybind11::arg("p2p_data_is_zero_tail") = false,
-             pybind11::arg("p2p_data_size") = 0)
+             pybind11::arg("p2p_data_size") = 0,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("submit_data_for_encoding_thread2", &ECCHECKNative::submit_data_for_encoding_thread2,
              pybind11::arg("data_addr") = 0,
              pybind11::arg("size") = 0,
@@ -7134,7 +7152,8 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("local_is_zero_tail") = false,
              pybind11::arg("remote_is_zero_tail") = false,
              pybind11::arg("p2p_data_is_zero_tail") = false,
-             pybind11::arg("p2p_data_size") = 0)
+             pybind11::arg("p2p_data_size") = 0,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("get_data_buffers_to_release", &ECCHECKNative::get_data_buffers_to_release)
         .def("get_encoding_buffers_to_release", &ECCHECKNative::get_encoding_buffers_to_release)
         .def("get_two_failure_recv_buffers_to_release", &ECCHECKNative::get_two_failure_recv_buffers_to_release)
@@ -7202,8 +7221,10 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("buffer_addr"), pybind11::arg("size"))
         .def("register_buffer", &ECCHECKNative::register_buffer,
              "Register buffer for RDMA operations",
-             pybind11::arg("addr"), pybind11::arg("size"))
+             pybind11::arg("addr"), pybind11::arg("size"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("unregister_buffer", &ECCHECKNative::unregister_buffer,
              "Unregister buffer for RDMA operations",
-             pybind11::arg("addr"));
+             pybind11::arg("addr"),
+             pybind11::call_guard<pybind11::gil_scoped_release>());
 }

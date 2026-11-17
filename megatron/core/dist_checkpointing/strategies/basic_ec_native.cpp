@@ -1338,6 +1338,13 @@ public:
         return buffers;
     }
 
+    void check_save_error() {
+        if (save_error_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(save_error_mutex_);
+            throw std::runtime_error("BasicEC save pipeline failed: " + save_error_message_);
+        }
+    }
+
     // Parity buffers (parity0_addr, parity1_addr) are released after send operations complete
     std::vector<uintptr_t> get_parity_buffers_to_release() {
         std::vector<uintptr_t> buffers;
@@ -1425,6 +1432,7 @@ public:
         // Check generalized workers
         int wait_count = 0;
         while (true) {
+            check_save_error();
             bool all_done = true;
             for (int i = 0; i < num_channels_; ++i) {
                 if (!send_completed_[i] || !recv_completed_[i]) { all_done = false; break; }
@@ -1443,6 +1451,7 @@ public:
     // Wait until all queued/in-flight save-path send/recv tasks finish (no sentinels required).
     void wait_for_pending_network_tasks() {
         while (true) {
+            check_save_error();
             bool queues_empty = true;
             for (int i = 0; i < num_channels_; ++i) {
                 std::lock_guard<std::mutex> lk_send(send_mutexes_[i]);
@@ -1726,6 +1735,17 @@ private:
     std::queue<uintptr_t> parity_buffers_to_release_;
     std::mutex release_queue_mutex_;
     std::atomic<int> network_tasks_inflight_{0};
+    std::atomic<bool> save_error_{false};
+    std::mutex save_error_mutex_;
+    std::string save_error_message_;
+
+    void record_save_error(const std::string& message) {
+        std::lock_guard<std::mutex> lock(save_error_mutex_);
+        if (!save_error_.load(std::memory_order_relaxed)) {
+            save_error_message_ = message;
+            save_error_.store(true, std::memory_order_release);
+        }
+    }
     std::mutex network_tasks_mutex_;
     std::condition_variable network_tasks_cv_;
     std::atomic<uint64_t> save_send_bytes_{0};
@@ -2685,13 +2705,18 @@ private:
                     reinterpret_cast<const uint8_t*>(task.addr), task.size);
             } else if (conn_.send_socket(idx).is_open()) {
                 send_with_size(conn_.send_socket(idx), task.addr, task.size);
+            } else {
+                throw std::runtime_error("No connected BasicEC send channel");
             }
                 save_send_bytes_.fetch_add(task.size, std::memory_order_relaxed);
                 save_send_tasks_.fetch_add(1, std::memory_order_relaxed);
             } catch (...) {
+                try { throw; }
+                catch (const std::exception& error) { record_save_error(error.what()); }
+                catch (...) { record_save_error("Unknown network worker error"); }
                 network_tasks_inflight_.fetch_sub(1, std::memory_order_acq_rel);
                 network_tasks_cv_.notify_all();
-                throw;
+                return;
             }
             network_tasks_inflight_.fetch_sub(1, std::memory_order_acq_rel);
             network_tasks_cv_.notify_all();
@@ -2742,15 +2767,20 @@ private:
             } else if (conn_.recv_socket(idx).is_open()) {
                 if (!recv_with_size_bool(conn_.recv_socket(idx),
                                          reinterpret_cast<void*>(task.addr), task.size)) {
-                    std::cerr << "BasicEC: RecvWorker[" << idx << "] recv failed" << std::endl;
+                    throw std::runtime_error("BasicEC receive failed");
                 }
+            } else {
+                throw std::runtime_error("No connected BasicEC receive channel");
             }
                 save_recv_bytes_.fetch_add(task.size, std::memory_order_relaxed);
                 save_recv_tasks_.fetch_add(1, std::memory_order_relaxed);
             } catch (...) {
+                try { throw; }
+                catch (const std::exception& error) { record_save_error(error.what()); }
+                catch (...) { record_save_error("Unknown network worker error"); }
                 network_tasks_inflight_.fetch_sub(1, std::memory_order_acq_rel);
                 network_tasks_cv_.notify_all();
-                throw;
+                return;
             }
             network_tasks_inflight_.fetch_sub(1, std::memory_order_acq_rel);
             network_tasks_cv_.notify_all();
@@ -3044,6 +3074,9 @@ private:
 
 PYBIND11_MODULE(basic_ec_native, m) {
     pybind11::class_<BasicECNative>(m, "BasicECNative")
+        .def_static("async_save_gil_safe", []() { return true; })
+        .def("check_save_error", &BasicECNative::check_save_error,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // Generalized constructor: vectors for variable number of channels
         .def(pybind11::init<const std::vector<std::string>&,
                             const std::vector<uint16_t>&,
@@ -3065,10 +3098,12 @@ PYBIND11_MODULE(basic_ec_native, m) {
         .def("register_buffer", &BasicECNative::register_buffer,
              "Register buffer for RDMA operations",
              pybind11::arg("addr"),
-             pybind11::arg("size"))
+             pybind11::arg("size"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("unregister_buffer", &BasicECNative::unregister_buffer,
              "Unregister buffer from RDMA",
-             pybind11::arg("addr"))
+             pybind11::arg("addr"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // Generalized save mode submit function (k+2 scheme)
         .def("submit_basic_ec_save_general", &BasicECNative::submit_basic_ec_save_general,
              "Generalized save: encode k data blocks to 2 parity and distribute",
@@ -3076,7 +3111,8 @@ PYBIND11_MODULE(basic_ec_native, m) {
              pybind11::arg("parity0_addr"),
              pybind11::arg("parity1_addr"),
              pybind11::arg("recv_addrs"),
-             pybind11::arg("size"))
+             pybind11::arg("size"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // Legacy unified save mode (backward compat for k=2)
         .def("submit_basic_ec_save", &BasicECNative::submit_basic_ec_save,
              "Unified save mode function: encode and submit send/recv tasks",
@@ -3087,7 +3123,8 @@ PYBIND11_MODULE(basic_ec_native, m) {
              pybind11::arg("recv_parity1_addr"),
              pybind11::arg("recv_parity0_addr"),
              pybind11::arg("recv_data1_addr"),
-             pybind11::arg("size"))
+             pybind11::arg("size"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // Generalized sentinel methods
         .def("submit_send_sentinels", &BasicECNative::submit_send_sentinels,
              pybind11::arg("num_sends"))
@@ -3118,14 +3155,17 @@ PYBIND11_MODULE(basic_ec_native, m) {
         // Common functions
         .def("get_data_buffers_to_release", &BasicECNative::get_data_buffers_to_release)
         .def("get_parity_buffers_to_release", &BasicECNative::get_parity_buffers_to_release)
-        .def("reset_encoding_completion_flags", &BasicECNative::reset_encoding_completion_flags)
+        .def("reset_encoding_completion_flags", &BasicECNative::reset_encoding_completion_flags,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("get_ft_timing_stats", &BasicECNative::get_ft_timing_stats,
              "Return per-rank timing: net_s wall-span; encode_s serial-equivalent encode CPU sum")
         .def("reset_load_timing_stats", &BasicECNative::reset_load_timing_stats,
              "Reset software/load timing counters without rebuilding connections")
-        .def("wait_for_encoding_completion", &BasicECNative::wait_for_encoding_completion)
+        .def("wait_for_encoding_completion", &BasicECNative::wait_for_encoding_completion,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait_for_pending_network_tasks", &BasicECNative::wait_for_pending_network_tasks,
-             "Wait until all in-flight save-path send/recv tasks complete (no sentinels)")
+             "Wait until all in-flight save-path send/recv tasks complete (no sentinels)",
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // Legacy save mode sentinels
         .def("submit_send_data1_sentinel", &BasicECNative::submit_send_data1_sentinel)
         .def("submit_send_parity0_sentinel", &BasicECNative::submit_send_parity0_sentinel)
@@ -3176,7 +3216,8 @@ PYBIND11_MODULE(basic_ec_native, m) {
              pybind11::arg("data_addrs"),
              pybind11::arg("parity0_addr"),
              pybind11::arg("parity1_addr"),
-             pybind11::arg("size"))
+             pybind11::arg("size"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // RS decode recovery (software recovery, synchronous)
         .def("submit_basic_ec_decode_recovery", &BasicECNative::submit_basic_ec_decode_recovery,
              "Recover m lost data blocks from k surviving blocks via RS decode (ISA-L)",

@@ -3137,6 +3137,8 @@ PYBIND11_MODULE(gemini_replicas_native, m) {
     m.doc() = "Gemini Replicas Native C++ Module with ASIO/RDMA for multi-replica data transfer";
     
     py::class_<GeminiReplicasNative>(m, "GeminiReplicasNative")
+        .def_static("async_save_gil_safe", []() { return true; },
+                    "Native waits release the GIL for in-process async checkpointing")
         .def(py::init<int, int, const std::vector<int>&, const std::vector<std::string>&, 
                       const std::vector<int>&, const std::string&, int, int, bool, int>(),
              py::arg("rank"),
@@ -3177,7 +3179,8 @@ PYBIND11_MODULE(gemini_replicas_native, m) {
         .def("stop", &GeminiReplicasNative::stop,
              "Stop workers and release connection resources")
         .def("wait_for_exchange_completion", &GeminiReplicasNative::wait_for_exchange_completion,
-             "Block on a condition variable until all current send/recv tasks complete or a worker reports an error")
+             "Block on a condition variable until all current send/recv tasks complete or a worker reports an error",
+             py::call_guard<py::gil_scoped_release>())
         .def("reset_exchange_state", &GeminiReplicasNative::reset_exchange_state,
              "Reset per-exchange flags for the next exchange")
         .def("is_initialized", &GeminiReplicasNative::is_initialized,
@@ -3194,10 +3197,12 @@ PYBIND11_MODULE(gemini_replicas_native, m) {
         .def("register_buffer", &GeminiReplicasNative::register_buffer,
              py::arg("buffer_addr"),
              py::arg("buffer_size"),
-             "Register buffer for RDMA operations (RDMA mode only)")
+             "Register buffer for RDMA operations (RDMA mode only)",
+             py::call_guard<py::gil_scoped_release>())
         .def("unregister_buffer", &GeminiReplicasNative::unregister_buffer,
              py::arg("buffer_addr"),
-             "Unregister buffer for RDMA operations (RDMA mode only)")
+             "Unregister buffer for RDMA operations (RDMA mode only)",
+             py::call_guard<py::gil_scoped_release>())
         .def("send_to_rank", &GeminiReplicasNative::send_to_rank,
              py::arg("target_rank"), py::arg("buffer_addr"), py::arg("size"),
              "Directed P2P send to a single target rank for hardware recovery (synchronous, blocking)")
@@ -3224,7 +3229,8 @@ PYBIND11_MODULE(gemini_replicas_native, m) {
         .def("start_mirror_worker", &GeminiReplicasNative::start_mirror_worker,
              "Start the mirror worker thread for async D2H copies")
         .def("wait_mirror_completion", &GeminiReplicasNative::wait_mirror_completion,
-             "Wait for all mirror tasks to complete and stop the mirror worker")
+             "Wait for all mirror tasks to complete and stop the mirror worker",
+             py::call_guard<py::gil_scoped_release>())
         .def("get_mirror_d2h_busy_s", &GeminiReplicasNative::get_mirror_d2h_busy_s,
              "Return summed per-copy CUDA D2H busy time in seconds");
 }

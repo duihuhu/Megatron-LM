@@ -143,6 +143,7 @@ CHECKPOINT_PATH=${CHECKPOINT_PATH:-"/dev/shm/models/gpt2-10b-4nodes-gemini-2-rep
 SHM_PKT="/dev/shm/shm_pkt"
 
 ARGS_TO_PASS=("$@")
+source "$(dirname "${BASH_SOURCE[0]}")/../gemini_async_save_args.sh"
 
 # Recovery mode args: enabled only for software / hardware load tests
 RECOVERY_MODE_ARGS=()
@@ -152,7 +153,7 @@ case "$MODE" in
         RECOVERY_MODE_ARGS=(
             --save $CHECKPOINT_PATH
             --gemini-replicas-channels-per-peer $GEMINI_REPLICAS_CHANNELS_PER_PEER
-            --ec-checkpoint-write-only-penultimate-iter
+            "${GEMINI_CHECKPOINT_WRITE_ARGS[@]}"
         )
         ;;
     software)
@@ -266,7 +267,7 @@ EVAL_AND_LOGGING_ARGS=(
     --save-interval 1
     --eval-interval 100
     #--save $CHECKPOINT_PATH
-    --ec-checkpoint-write-only-penultimate-iter
+    "${GEMINI_CHECKPOINT_WRITE_ARGS[@]}"
     --eval-iters 1
     --tensorboard-dir $TENSORBOARD_LOGS_PATH
 
@@ -274,6 +275,7 @@ EVAL_AND_LOGGING_ARGS=(
     # ---------------------------------------------------------------------------
     --use-gemini-replicas
     --use-gemini-replicas-optimized
+    "${GEMINI_ASYNC_SAVE_ARGS[@]}"
 
     # ---------------------------------------------------------------------------
     # ---------------------------------------------------------------------------

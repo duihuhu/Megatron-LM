@@ -10,7 +10,9 @@ export CONCORD_RECOVERY_SKIP_PADDING=0
 # Example: ./test_concord.sh 0
 # Example (2 GPUs per container): ./test_concord.sh 0 2 3
 
-cd /workspace/Megatron-LM || exit 1
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=${MEGATRON_ROOT:-$(cd "$SCRIPT_DIR/../../../.." && pwd)}
+cd "$REPO_ROOT" || exit 1
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export DEBUG_COMMUNICATE=1
@@ -81,7 +83,7 @@ export NCCL_SOCKET_IFNAME=$NETIFACES_INTERFACE
 export GLOO_SOCKET_IFNAME=$NETIFACES_INTERFACE
 
 # POA table directory (auto-generates if file not found)
-CONCORD_TABLE_DIR="/workspace/Megatron-LM/megatron/core/dist_checkpointing/strategies"
+CONCORD_TABLE_DIR=${CONCORD_TABLE_DIR:-"$REPO_ROOT/megatron/core/dist_checkpointing/strategies"}
 
 # If first argument is a numeric node rank use it, otherwise default to 0
 NODE_RANK=0
@@ -194,6 +196,7 @@ if [ -n "$1" ] && [[ "$1" =~ ^(save|software|hardware|hardware2|inprocess|inproc
     shift
 fi
 ARGS_TO_PASS=("$@")
+source "$SCRIPT_DIR/../concord_async_save_args.sh"
 RECOVERY_MODE_ARGS=()
 CONCORD_HW_EARLY_OPTIMIZER=${CONCORD_HW_EARLY_OPTIMIZER:-0}
 case "$CONCORD_HW_EARLY_OPTIMIZER" in
@@ -222,7 +225,7 @@ case "$MODE" in
     save)
         RECOVERY_MODE_ARGS=(
             --save $CHECKPOINT_PATH
-            --ec-checkpoint-write-only-penultimate-iter
+            "${CONCORD_CHECKPOINT_WRITE_ARGS[@]}"
             "${CONCORD_ASYNC_PARITY_ARGS[@]}"
             --concord-layer-exchange-encode
         )
@@ -370,7 +373,7 @@ EVAL_AND_LOGGING_ARGS=(
     --save-interval 1
     --eval-interval 100
     #--save $CHECKPOINT_PATH
-    --ec-checkpoint-write-only-penultimate-iter
+    "${CONCORD_CHECKPOINT_WRITE_ARGS[@]}"
     #--load $CHECKPOINT_PATH
     
     --eval-iters 1
@@ -378,6 +381,7 @@ EVAL_AND_LOGGING_ARGS=(
 
     --use-concord
     "${CONCORD_TOPOLOGY_ARGS[@]}"
+    "${CONCORD_ASYNC_SAVE_ARGS[@]}"
     --concord-table-dir $CONCORD_TABLE_DIR
     --ckpt-format torch
     --save-embeddings-separately

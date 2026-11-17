@@ -1,5 +1,9 @@
 #!/bin/bash
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=${MEGATRON_ROOT:-$(cd "$SCRIPT_DIR/../../../.." && pwd)}
+cd "$REPO_ROOT" || exit 1
+
 # ONNX in the container uses legacy generated protobuf descriptors.
 export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=${PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION:-python}
 
@@ -66,7 +70,7 @@ fi
 
 # ---- mode parsing (save | software | hardware, after GPU IDs) ----
 MODE=save
-if [ -n "$1" ] && [[ "$1" =~ ^(save|software|hardware|hardware2|inprocess|inprocess2|inprocess_sw)$ ]]; then
+if [ -n "$1" ] && [[ "$1" =~ ^(save|load|software|hardware|hardware2|inprocess|inprocess2|inprocess_sw)$ ]]; then
     MODE="$1"
     shift
 fi
@@ -105,17 +109,19 @@ export CUDA_VISIBLE_DEVICES=$(IFS=, ; echo "${GPU_IDS[*]}")
 export NCCL_DEBUG_FILE=./nccl.log.node${NODE_RANK}
 WORLD_SIZE=$(($GPUS_PER_NODE*$NNODES))
 
-VOCAB_FILE="/workspace/Megatron-LM/pre-tests/opt/opt_data/gpt2-vocab.json"
-MERGE_FILE="/workspace/Megatron-LM/pre-tests/opt/opt_data/gpt2-merges.txt"
+VOCAB_FILE="$REPO_ROOT/pre-tests/opt/opt_data/gpt2-vocab.json"
+MERGE_FILE="$REPO_ROOT/pre-tests/opt/opt_data/gpt2-merges.txt"
 
-TENSORBOARD_LOGS_PATH=${TENSORBOARD_LOGS_PATH:-"/workspace/Megatron-LM/logs/gpt2-20b-4nodes/basic_ec"}
+TENSORBOARD_LOGS_PATH=${TENSORBOARD_LOGS_PATH:-"$REPO_ROOT/logs/gpt2-20b-4nodes/basic_ec"}
 CHECKPOINT_PATH=${CHECKPOINT_PATH:-"/dev/shm/models/gpt2-20b-4nodes-basic-ec"}
-# DATA_PATH="/workspace/Megatron-LM/pre-tests/opt/opt_data/wiki_text_sentence"
+# DATA_PATH="$REPO_ROOT/pre-tests/opt/opt_data/wiki_text_sentence"
 
 SHM_PKT="/dev/shm/shm_pkt"
 
 # Remaining args after node-rank and GPU ids are passed to the training script
 ARGS_TO_PASS=("$@")
+EC_ASYNC_SCHEME=basic_ec
+source "$SCRIPT_DIR/../ec_async_save_args.sh"
 
 # Recovery mode args: enabled only for software / hardware load tests
 RECOVERY_MODE_ARGS=()
@@ -124,8 +130,11 @@ case "$MODE" in
     save)
         RECOVERY_MODE_ARGS=(
             --save $CHECKPOINT_PATH
-            --ec-checkpoint-write-only-penultimate-iter
+    "${EC_CHECKPOINT_WRITE_ARGS[@]}"
         )
+        ;;
+    load)
+        RECOVERY_MODE_ARGS=(--load "$CHECKPOINT_PATH")
         ;;
     software)
         RECOVERY_MODE_ARGS=(
@@ -216,7 +225,7 @@ GPT_ARGS=(
     --global-batch-size $GLOBAL_BATCH_SIZE
     --lr 0.00005
     --train-iters 10
-    --ec-checkpoint-write-only-penultimate-iter
+    "${EC_CHECKPOINT_WRITE_ARGS[@]}"
     --lr-decay-iters 320000
     --lr-decay-style cosine
     --min-lr 1.0e-5
@@ -258,6 +267,7 @@ EVAL_AND_LOGGING_ARGS=(
     # --use-distributed-optimizer
     # --use-basic-ec-software-failure
     --use-basic-ec
+    "${EC_ASYNC_SAVE_ARGS[@]}"
     --ckpt-format torch
     # --no-save-optim
     # --no-load-optim
@@ -322,7 +332,7 @@ exec taskset -c "$ec_cpus" "${PYTHON_BIN:-python}" "$@"
 # -------------------------------------------------------------------------
 if [ "${PRINT_CMD:-0}" != "0" ]; then
     printf 'Would run (Node %s, mode=%s, topology-aware per-rank CPU binding): ' "$NODE_RANK" "$MODE"
-    printf 'PYTHONPATH=%q CUDA_VISIBLE_DEVICES=%q ' "$PYTHONPATH:/workspace/Megatron-LM" "$CUDA_VISIBLE_DEVICES"
+    printf 'PYTHONPATH=%q CUDA_VISIBLE_DEVICES=%q ' "$PYTHONPATH:$REPO_ROOT" "$CUDA_VISIBLE_DEVICES"
     printf '%q ' torchrun "${DISTRIBUTED_ARGS[@]}" --no-python bash -c '<physical-GPU CPU binding>' _ \
         pretrain_gpt.py "${GPT_ARGS[@]}" "${DATA_ARGS[@]}" "${MODEL_PARALLEL_ARGS[@]}" \
         "${EVAL_AND_LOGGING_ARGS[@]}" "${RECOVERY_MODE_ARGS[@]}" --distributed-backend nccl \
@@ -338,7 +348,7 @@ echo "NCCL_DEBUG_FILE: $NCCL_DEBUG_FILE"
 export USE_FLASH_ATTN=1 && \
 export NVTE_SYNC_P2P=1 && \
 
-PYTHONPATH=$PYTHONPATH:/workspace/Megatron-LM torchrun "${DISTRIBUTED_ARGS[@]}" \
+PYTHONPATH=$PYTHONPATH:$REPO_ROOT torchrun "${DISTRIBUTED_ARGS[@]}" \
     --no-python bash -c "$EC_RANK_LAUNCH" _ \
     pretrain_gpt.py \
     "${GPT_ARGS[@]}" \

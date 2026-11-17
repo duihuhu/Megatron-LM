@@ -21,7 +21,13 @@
 #
 #   # 4 nodes with 2 GPUs (IDs 2, 3), and pass additional training arguments
 #   ./test_eccheck_4nodes_node_335M_gemini_replicas_legacy.sh 0 2 3 --train-iters 50
+#
+# Slurm exec: omit GPU IDs to use all allocated GPU UUIDs. Numeric GPU IDs
+# select indices within the allocation. Set NNODES=1 for a single torchrun.
+#   NNODES=1 bash pre-tests/gpt2/a800/test_335M_gemini_replicas.sh 0 save
 # =============================================================================
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export DEBUG_COMMUNICATE=1
@@ -47,7 +53,7 @@ export GEMINI_REPLICAS_INTERFACE=$NETIFACES_INTERFACE
 # export GEMINI_REPLICAS_BASE_PORT=12345
 
 MASTER_PORT=${MASTER_PORT:-6000}
-NNODES=${NNODES:-8}
+NNODES=${NNODES:-4}
 
 # Gemini uses one shared port namespace per distributed job.
 # Keep the same base ports on all simulated nodes; change these env vars only
@@ -73,7 +79,37 @@ while [ -n "$1" ] && [[ "$1" =~ ^[0-9]+$ ]]; do
     shift
 done
 
-if [ "${#GPU_IDS[@]}" -eq 0 ]; then
+if [ -n "${SLURM_EXEC_GPU_UUIDS:-}" ]; then
+    IFS=, read -r -a SLURM_ALLOCATED_GPUS <<< "$SLURM_EXEC_GPU_UUIDS"
+    for allocated_gpu in "${SLURM_ALLOCATED_GPUS[@]}"; do
+        if [[ "$allocated_gpu" != GPU-* ]]; then
+            echo "Error: Invalid GPU UUID in SLURM_EXEC_GPU_UUIDS: $allocated_gpu" >&2
+            exit 1
+        fi
+    done
+    if [ "${#GPU_IDS[@]}" -eq 0 ]; then
+        GPU_IDS=("${SLURM_ALLOCATED_GPUS[@]}")
+    else
+        SLURM_SELECTED_GPUS=()
+        for gpu_index in "${GPU_IDS[@]}"; do
+            gpu_index=$((10#$gpu_index))
+            if ((gpu_index >= ${#SLURM_ALLOCATED_GPUS[@]})); then
+                echo "Error: GPU index $gpu_index is outside the Slurm allocation (0..$((${#SLURM_ALLOCATED_GPUS[@]} - 1)))." >&2
+                exit 1
+            fi
+            allocated_gpu=${SLURM_ALLOCATED_GPUS[$gpu_index]}
+            for selected_gpu in "${SLURM_SELECTED_GPUS[@]}"; do
+                if [ "$selected_gpu" = "$allocated_gpu" ]; then
+                    echo "Error: Duplicate GPU index $gpu_index in the Slurm allocation." >&2
+                    exit 1
+                fi
+            done
+            SLURM_SELECTED_GPUS+=("$allocated_gpu")
+        done
+        GPU_IDS=("${SLURM_SELECTED_GPUS[@]}")
+    fi
+    unset SLURM_ALLOCATED_GPUS SLURM_SELECTED_GPUS allocated_gpu selected_gpu gpu_index
+elif [ "${#GPU_IDS[@]}" -eq 0 ]; then
     echo "Error: At least one GPU id must be specified."
     echo "Usage: $0 <node_rank> <gpu_id_0> [gpu_id_1 ...] [additional_args...]"
     exit 1
@@ -115,7 +151,7 @@ DATA_PATH="/workspace/models/gpt2-345m-0/codeparrot_content_document"
 SHM_PKT="/dev/shm/shm_pkt"
 
 MODE=save
-if [ -n "$1" ] && [[ "$1" =~ ^(save|software|hardware|hardware2|inprocess)$ ]]; then
+if [ -n "$1" ] && [[ "$1" =~ ^(save|load|software|hardware|hardware2|inprocess)$ ]]; then
     MODE="$1"
     shift
 fi
@@ -125,9 +161,13 @@ case "$MODE" in
     save)
         RECOVERY_MODE_ARGS=(
             --save $CHECKPOINT_PATH
-            --ec-checkpoint-write-only-penultimate-iter
+            #--ec-checkpoint-write-only-penultimate-iter
             --gemini-replicas-channels-per-peer 8
+            --async-save
         )
+        ;;
+    load)
+        RECOVERY_MODE_ARGS=(--load "$CHECKPOINT_PATH")
         ;;
     software)
         RECOVERY_MODE_ARGS=(
@@ -213,7 +253,7 @@ GPT_ARGS=(
 
 MODEL_PARALLEL_ARGS=(
     --tensor-model-parallel-size 1
-    --pipeline-model-parallel-size 8
+    --pipeline-model-parallel-size 4
 )
 
 # =============================================================================
@@ -326,7 +366,7 @@ mkdir -p logs/csv
 
 # -------------------------------------------------------------------------
 if [ "${PRINT_CMD:-0}" != "0" ]; then
-    echo "Would run (Node $NODE_RANK): PYTHONPATH=$PYTHONPATH:/workspace/Megatron-LM torchrun ${DISTRIBUTED_ARGS[@]} pretrain_gpt.py ${GPT_ARGS[@]} ${DATA_ARGS[@]} ${MODEL_PARALLEL_ARGS[@]} ${RECOVERY_MODE_ARGS[@]} ${EVAL_AND_LOGGING_ARGS[@]} --distributed-backend nccl ${ARGS_TO_PASS[@]}"
+    echo "Would run (Node $NODE_RANK): CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES PYTHONPATH=$PYTHONPATH:$REPO_ROOT torchrun ${DISTRIBUTED_ARGS[@]} $REPO_ROOT/pretrain_gpt.py ${GPT_ARGS[@]} ${DATA_ARGS[@]} ${MODEL_PARALLEL_ARGS[@]} ${RECOVERY_MODE_ARGS[@]} ${EVAL_AND_LOGGING_ARGS[@]} --distributed-backend nccl ${ARGS_TO_PASS[@]}"
     exit 0
 fi
 # -------------------------------------------------------------------------
@@ -339,8 +379,8 @@ echo "NCCL_DEBUG_FILE: $NCCL_DEBUG_FILE"
 export USE_FLASH_ATTN=1 && \
 export NVTE_SYNC_P2P=1 && \
 
-PYTHONPATH=$PYTHONPATH:/workspace/Megatron-LM torchrun ${DISTRIBUTED_ARGS[@]} \
-    pretrain_gpt.py \
+PYTHONPATH=$PYTHONPATH:$REPO_ROOT torchrun ${DISTRIBUTED_ARGS[@]} \
+    "$REPO_ROOT/pretrain_gpt.py" \
     ${GPT_ARGS[@]} \
     ${DATA_ARGS[@]} \
     ${MODEL_PARALLEL_ARGS[@]} \

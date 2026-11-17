@@ -1,5 +1,8 @@
 #!/bin/bash
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=${MEGATRON_ROOT:-$(cd "$SCRIPT_DIR/../../.." && pwd)}
+
 # Script to run a single node in 4-node simulation (default 1 GPU per node)
 # Usage: ./test_eccheck_4nodes_node_335M_eccheck.sh <node_rank> <gpu_id_0> [gpu_id_1 ...] [additional_args...]
 # Example: ./test_eccheck_4nodes_node_335M_eccheck.sh 0 0
@@ -8,16 +11,16 @@
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export DEBUG_COMMUNICATE=${DEBUG_COMMUNICATE:-0}
 export DEBUG_PARALLEL_STATES=${DEBUG_PARALLEL_STATES:-0}
-export NETIFACES_INTERFACE=bond0
+export NETIFACES_INTERFACE=${NETIFACES_INTERFACE:-bond0}
 
 export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
 export NCCL_DEBUG_SUBSYS=${NCCL_DEBUG_SUBSYS:-INIT}
 export NCCL_IB_DISABLE=1
-MASTER_ADDR=10.0.0.62
+MASTER_ADDR=${MASTER_ADDR:-10.0.0.62}
 
 export ECCHECK_USE_ASIO=true
-MASTER_PORT=7000
-NNODES=8
+MASTER_PORT=${MASTER_PORT:-7000}
+NNODES=${NNODES:-8}
 
 export NCCL_SOCKET_IFNAME=$NETIFACES_INTERFACE
 export GLOO_SOCKET_IFNAME=$NETIFACES_INTERFACE
@@ -42,9 +45,39 @@ while [ -n "$1" ] && [[ "$1" =~ ^[0-9]+$ ]]; do
     shift
 done
 
-if [ "${#GPU_IDS[@]}" -eq 0 ]; then
+if [ -n "${SLURM_EXEC_GPU_UUIDS:-}" ]; then
+    IFS=, read -r -a SLURM_ALLOCATED_GPUS <<< "$SLURM_EXEC_GPU_UUIDS"
+    for allocated_gpu in "${SLURM_ALLOCATED_GPUS[@]}"; do
+        if [[ "$allocated_gpu" != GPU-* ]]; then
+            echo "Error: Invalid GPU UUID in SLURM_EXEC_GPU_UUIDS: $allocated_gpu" >&2
+            exit 1
+        fi
+    done
+    if [ "${#GPU_IDS[@]}" -eq 0 ]; then
+        GPU_IDS=("${SLURM_ALLOCATED_GPUS[@]}")
+    else
+        SLURM_SELECTED_GPUS=()
+        for gpu_index in "${GPU_IDS[@]}"; do
+            gpu_index=$((10#$gpu_index))
+            if ((gpu_index >= ${#SLURM_ALLOCATED_GPUS[@]})); then
+                echo "Error: GPU index $gpu_index is outside the Slurm allocation (0..$((${#SLURM_ALLOCATED_GPUS[@]} - 1)))." >&2
+                exit 1
+            fi
+            allocated_gpu=${SLURM_ALLOCATED_GPUS[$gpu_index]}
+            for selected_gpu in "${SLURM_SELECTED_GPUS[@]}"; do
+                if [ "$selected_gpu" = "$allocated_gpu" ]; then
+                    echo "Error: Duplicate GPU index $gpu_index in the Slurm allocation." >&2
+                    exit 1
+                fi
+            done
+            SLURM_SELECTED_GPUS+=("$allocated_gpu")
+        done
+        GPU_IDS=("${SLURM_SELECTED_GPUS[@]}")
+    fi
+    unset SLURM_ALLOCATED_GPUS SLURM_SELECTED_GPUS allocated_gpu selected_gpu gpu_index
+elif [ "${#GPU_IDS[@]}" -eq 0 ]; then
     echo "Error: At least one GPU id must be specified."
-    echo "Usage: ./test_eccheck_4nodes_node_335M_eccheck.sh <node_rank> <gpu_id_0> [gpu_id_1 ...] [additional_args...]"
+    echo "Usage: ./test_335M_eccheck.sh <node_rank> <gpu_id_0> [gpu_id_1 ...] [mode] [additional_args...]"
     exit 1
 fi
 
@@ -57,8 +90,8 @@ export CUDA_VISIBLE_DEVICES=$(IFS=, ; echo "${GPU_IDS[*]}")
 export NCCL_DEBUG_FILE=./nccl.log.node${NODE_RANK}
 WORLD_SIZE=$(($GPUS_PER_NODE*$NNODES))
 
-VOCAB_FILE="/workspace/Megatron-LM/pre-tests/gpt2/data/gpt2-vocab.json"
-MERGE_FILE="/workspace/Megatron-LM/pre-tests/gpt2/data/gpt2-merges.txt"
+VOCAB_FILE="$REPO_ROOT/pre-tests/gpt2/data/gpt2-vocab.json"
+MERGE_FILE="$REPO_ROOT/pre-tests/gpt2/data/gpt2-merges.txt"
 
 TENSORBOARD_LOGS_PATH="/workspace/models/gpt2-345m-0/logs"
 CHECKPOINT_PATH="/dev/shm/data/checkpoint/models/gpt2-345m-0-eccheck"
@@ -67,11 +100,13 @@ DATA_PATH="/workspace/models/gpt2-345m-0/codeparrot_content_document"
 SHM_PKT="/dev/shm/shm_pkt"
 
 MODE=save
-if [ -n "$1" ] && [[ "$1" =~ ^(save|software|hardware|hardware2|inprocess|inprocess2|inprocess_sw)$ ]]; then
+if [ -n "$1" ] && [[ "$1" =~ ^(save|load|software|hardware|hardware2|inprocess|inprocess2|inprocess_sw)$ ]]; then
     MODE="$1"
     shift
 fi
 ARGS_TO_PASS=("$@")
+EC_ASYNC_SCHEME=eccheck
+source "$SCRIPT_DIR/../para_a800/ec_async_save_args.sh"
 RECOVERY_MODE_ARGS=()
 FT_INPROCESS_RECOVERY_REPEAT=${FT_INPROCESS_RECOVERY_REPEAT:-3}
 ECCHECK_RECOVERY_CLUSTER=${ECCHECK_RECOVERY_CLUSTER:-0}
@@ -80,8 +115,11 @@ case "$MODE" in
     save)
         RECOVERY_MODE_ARGS=(
             --save $CHECKPOINT_PATH
-            --ec-checkpoint-write-only-penultimate-iter
+    "${EC_CHECKPOINT_WRITE_ARGS[@]}"
         )
+        ;;
+    load)
+        RECOVERY_MODE_ARGS=(--load "$CHECKPOINT_PATH")
         ;;
     software)
         RECOVERY_MODE_ARGS=(
@@ -195,6 +233,7 @@ EVAL_AND_LOGGING_ARGS=(
     --eval-iters 1
     --tensorboard-dir $TENSORBOARD_LOGS_PATH
     --use-eccheck
+    "${EC_ASYNC_SAVE_ARGS[@]}"
     #--use-eccheck-two-failures
     #--use-eccheck-software-failure # toggle for software failure; untoggled for hardware failure
     --ckpt-format torch
@@ -211,7 +250,7 @@ mkdir -p logs/csv
 # Print command if PRINT_CMD is set
 # -------------------------------------------------------------------------
 if [ "${PRINT_CMD:-0}" != "0" ]; then
-    echo "Would run (Node $NODE_RANK): PYTHONPATH=$PYTHONPATH:/workspace/Megatron-LM CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES torchrun ${DISTRIBUTED_ARGS[@]} pretrain_gpt.py ${GPT_ARGS[@]} ${DATA_ARGS[@]} ${MODEL_PARALLEL_ARGS[@]} ${EVAL_AND_LOGGING_ARGS[@]} ${RECOVERY_MODE_ARGS[@]} --distributed-backend nccl ${ARGS_TO_PASS[@]}"
+    echo "Would run (Node $NODE_RANK): PYTHONPATH=$PYTHONPATH:$REPO_ROOT CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES torchrun ${DISTRIBUTED_ARGS[@]} "$REPO_ROOT/pretrain_gpt.py" ${GPT_ARGS[@]} ${DATA_ARGS[@]} ${MODEL_PARALLEL_ARGS[@]} ${EVAL_AND_LOGGING_ARGS[@]} ${RECOVERY_MODE_ARGS[@]} --distributed-backend nccl ${ARGS_TO_PASS[@]}"
     exit 0
 fi
 # -------------------------------------------------------------------------
@@ -222,8 +261,8 @@ echo "NCCL_DEBUG_FILE: $NCCL_DEBUG_FILE"
 export USE_FLASH_ATTN=1 && \
 export NVTE_SYNC_P2P=1 && \
 
-PYTHONPATH=$PYTHONPATH:/workspace/Megatron-LM torchrun ${DISTRIBUTED_ARGS[@]} \
-    pretrain_gpt.py \
+PYTHONPATH=$PYTHONPATH:$REPO_ROOT torchrun ${DISTRIBUTED_ARGS[@]} \
+    "$REPO_ROOT/pretrain_gpt.py" \
     ${GPT_ARGS[@]} \
     ${DATA_ARGS[@]} \
     ${MODEL_PARALLEL_ARGS[@]} \

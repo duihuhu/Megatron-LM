@@ -4,6 +4,11 @@
 # Usage: ./test_335M_concord.sh <node_rank> <gpu_id_0> [gpu_id_1 ...] [mode] [additional_args...]
 # Example: ./test_335M_concord.sh 0 0
 # Example (2 GPUs per container): ./test_335M_concord.sh 0 2 3 inprocess2
+# Under Slurm exec, omit GPU IDs to use all allocated GPUs. Numeric IDs select
+# indices within the allocation, rather than physical GPUs outside the job.
+# Single-machine four-node tests launch ranks 0..3 with one allocated GPU each.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+
 export CONCORD_ENABLE_RECOVERY_PARITY_REPAIR=1
 export CONCORD_RECOVERY_SKIP_PADDING=0
 #export CONCORD_TRACE_INIT=1
@@ -16,7 +21,7 @@ export CONCORD_LAYER_ENCODE_BATCH=2
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export DEBUG_COMMUNICATE=1
 export DEBUG_PARALLEL_STATES=1
-export NETIFACES_INTERFACE=bond0
+export NETIFACES_INTERFACE=${NETIFACES_INTERFACE:-bond0}
 
 export NCCL_DEBUG=INFO
 export NCCL_DEBUG_SUBSYS=ALL
@@ -30,13 +35,13 @@ export CONCORD_BASE_IP=$MASTER_ADDR
 # Keep this separate from torchrun MASTER_PORT and move it if a port is busy.
 export CONCORD_BASE_PORT=${CONCORD_BASE_PORT:-27200}
 MASTER_PORT=${MASTER_PORT:-6000}
-NNODES=${NNODES:-8}
+NNODES=${NNODES:-4}
 
 export NCCL_SOCKET_IFNAME=$NETIFACES_INTERFACE
 export GLOO_SOCKET_IFNAME=$NETIFACES_INTERFACE
 
 # POA table directory (auto-generates if file not found)
-CONCORD_TABLE_DIR="/workspace/Megatron-LM/megatron/core/dist_checkpointing/strategies"
+CONCORD_TABLE_DIR=${CONCORD_TABLE_DIR:-"$REPO_ROOT/megatron/core/dist_checkpointing/strategies"}
 
 # If first argument is a numeric node rank use it, otherwise default to 0
 NODE_RANK=0
@@ -54,7 +59,37 @@ while [ -n "$1" ] && [[ "$1" =~ ^[0-9]+$ ]]; do
     shift
 done
 
-if [ "${#GPU_IDS[@]}" -eq 0 ]; then
+if [ -n "${SLURM_EXEC_GPU_UUIDS:-}" ]; then
+    IFS=, read -r -a SLURM_ALLOCATED_GPUS <<< "$SLURM_EXEC_GPU_UUIDS"
+    for allocated_gpu in "${SLURM_ALLOCATED_GPUS[@]}"; do
+        if [[ "$allocated_gpu" != GPU-* ]]; then
+            echo "Error: Invalid GPU UUID in SLURM_EXEC_GPU_UUIDS: $allocated_gpu" >&2
+            exit 1
+        fi
+    done
+    if [ "${#GPU_IDS[@]}" -eq 0 ]; then
+        GPU_IDS=("${SLURM_ALLOCATED_GPUS[@]}")
+    else
+        SLURM_SELECTED_GPUS=()
+        for gpu_index in "${GPU_IDS[@]}"; do
+            gpu_index=$((10#$gpu_index))
+            if ((gpu_index >= ${#SLURM_ALLOCATED_GPUS[@]})); then
+                echo "Error: GPU index $gpu_index is outside the Slurm allocation (0..$((${#SLURM_ALLOCATED_GPUS[@]} - 1)))." >&2
+                exit 1
+            fi
+            allocated_gpu=${SLURM_ALLOCATED_GPUS[$gpu_index]}
+            for selected_gpu in "${SLURM_SELECTED_GPUS[@]}"; do
+                if [ "$selected_gpu" = "$allocated_gpu" ]; then
+                    echo "Error: Duplicate GPU index $gpu_index in the Slurm allocation." >&2
+                    exit 1
+                fi
+            done
+            SLURM_SELECTED_GPUS+=("$allocated_gpu")
+        done
+        GPU_IDS=("${SLURM_SELECTED_GPUS[@]}")
+    fi
+    unset SLURM_ALLOCATED_GPUS SLURM_SELECTED_GPUS allocated_gpu selected_gpu gpu_index
+elif [ "${#GPU_IDS[@]}" -eq 0 ]; then
     echo "Error: At least one GPU id must be specified."
     echo "Usage: ./test_335M_concord.sh <node_rank> <gpu_id_0> [gpu_id_1 ...] [mode] [additional_args...]"
     exit 1
@@ -89,7 +124,7 @@ DATA_PATH="/workspace/models/gpt2-345m-0/codeparrot_content_document"
 SHM_PKT="/dev/shm/shm_pkt"
 
 MODE=save
-if [ -n "$1" ] && [[ "$1" =~ ^(save|software|hardware|hardware2|inprocess|inprocess2|inprocess_sw)$ ]]; then
+if [ -n "$1" ] && [[ "$1" =~ ^(save|load|software|hardware|hardware2|inprocess|inprocess2|inprocess_sw)$ ]]; then
     MODE="$1"
     shift
 fi
@@ -97,6 +132,8 @@ fi
 
 
 ARGS_TO_PASS=("$@")
+CONCORD_ASYNC_SAVE=${CONCORD_ASYNC_SAVE:-1}
+source "$REPO_ROOT/pre-tests/gpt2/para_a800/concord_async_save_args.sh"
 RECOVERY_MODE_ARGS=()
 FT_INPROCESS_RECOVERY_REPEAT=${FT_INPROCESS_RECOVERY_REPEAT:-3}
 
@@ -121,14 +158,15 @@ case "$MODE" in
     save)
         RECOVERY_MODE_ARGS=(
             --save $CHECKPOINT_PATH
-            --ec-checkpoint-write-only-penultimate-iter
+            "${CONCORD_ASYNC_SAVE_ARGS[@]}"
+            "${CONCORD_CHECKPOINT_WRITE_ARGS[@]}"
             --concord-layer-exchange-encode
         )
         if [ "${CONCORD_ASYNC_PARITY:-1}" != "0" ]; then
             RECOVERY_MODE_ARGS+=(--concord-async-parity)
         fi
         ;;
-    software)
+    load|software)
         RECOVERY_MODE_ARGS=(
             --load $CHECKPOINT_PATH
         )
@@ -232,7 +270,7 @@ GPT_ARGS=(
 
 MODEL_PARALLEL_ARGS=(
     --tensor-model-parallel-size 1
-    --pipeline-model-parallel-size 8
+    --pipeline-model-parallel-size 4
 )
 
 EVAL_AND_LOGGING_ARGS=(
@@ -250,7 +288,7 @@ EVAL_AND_LOGGING_ARGS=(
     --use-concord
     --concord-distribute-common
     #--concord-debug
-    --concord-n 8
+    --concord-n 4
     #--use-concord-software-failure
     #--concord-failed-ranks 0
     --concord-table-dir $CONCORD_TABLE_DIR
@@ -265,12 +303,14 @@ mkdir -p logs/csv
 
 # -------------------------------------------------------------------------
 if [ "${PRINT_CMD:-0}" != "0" ]; then
-    echo "Would run (Node $NODE_RANK): PYTHONPATH=$PYTHONPATH:/workspace/Megatron-LM CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES torchrun ${DISTRIBUTED_ARGS[@]} pretrain_gpt.py ${GPT_ARGS[@]} ${DATA_ARGS[@]} ${MODEL_PARALLEL_ARGS[@]} ${RECOVERY_MODE_ARGS[@]} ${EVAL_AND_LOGGING_ARGS[@]} --distributed-backend nccl ${ARGS_TO_PASS[@]}"
+    echo "Would run (Node $NODE_RANK): PYTHONPATH=$PYTHONPATH:$REPO_ROOT CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES torchrun ${DISTRIBUTED_ARGS[@]} $REPO_ROOT/pretrain_gpt.py ${GPT_ARGS[@]} ${DATA_ARGS[@]} ${MODEL_PARALLEL_ARGS[@]} ${RECOVERY_MODE_ARGS[@]} ${EVAL_AND_LOGGING_ARGS[@]} --distributed-backend nccl ${ARGS_TO_PASS[@]}"
     exit 0
 fi
 # -------------------------------------------------------------------------
 
 echo "Starting Node $NODE_RANK with GPUs $CUDA_VISIBLE_DEVICES (Concord)"
+echo "WORLD_SIZE=$WORLD_SIZE GPUS_PER_NODE=$GPUS_PER_NODE NNODES=$NNODES"
+echo "CONCORD_ASYNC_SAVE=$CONCORD_ASYNC_SAVE CONCORD_ASYNC_PARITY=${CONCORD_ASYNC_PARITY:-0}"
 echo "NCCL_DEBUG_FILE: $NCCL_DEBUG_FILE"
 echo "CONCORD_TABLE_DIR: $CONCORD_TABLE_DIR"
 echo "CONCORD_BASE_IP: $CONCORD_BASE_IP"
@@ -278,8 +318,8 @@ echo "CONCORD_BASE_IP: $CONCORD_BASE_IP"
 export USE_FLASH_ATTN=1 && \
 export NVTE_SYNC_P2P=1 && \
 
-PYTHONPATH=$PYTHONPATH:/workspace/Megatron-LM torchrun ${DISTRIBUTED_ARGS[@]} \
-    pretrain_gpt.py \
+PYTHONPATH=$PYTHONPATH:$REPO_ROOT torchrun ${DISTRIBUTED_ARGS[@]} \
+    "$REPO_ROOT/pretrain_gpt.py" \
     ${GPT_ARGS[@]} \
     ${DATA_ARGS[@]} \
     ${MODEL_PARALLEL_ARGS[@]} \

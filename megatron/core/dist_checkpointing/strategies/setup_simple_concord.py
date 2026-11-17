@@ -2,9 +2,24 @@
 """Build script for Concord native module (pybind11 + Boost.Asio + RDMA verbs)."""
 
 import os
+from pathlib import Path
+import sys
 
 import pybind11
-import torch
+
+# This directory also contains the checkpoint strategy named torch.py. Keep it
+# out of the module search path while importing the installed PyTorch package.
+build_directory = Path(__file__).resolve().parent
+original_sys_path = sys.path[:]
+try:
+    sys.path[:] = [
+        entry for entry in sys.path
+        if Path(entry or os.getcwd()).resolve() != build_directory
+    ]
+    import torch
+finally:
+    sys.path[:] = original_sys_path
+
 from pybind11.setup_helpers import Pybind11Extension, build_ext
 from setuptools import setup
 

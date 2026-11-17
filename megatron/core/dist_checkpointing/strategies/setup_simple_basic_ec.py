@@ -6,7 +6,23 @@ Simple setup script for BasicEC native C++ module (minimal dependencies).
 from setuptools import setup, Extension
 from pybind11.setup_helpers import Pybind11Extension, build_ext
 import pybind11
-import torch
+import os
+import sys
+from pathlib import Path
+
+# This directory also contains the checkpoint strategy named torch.py. Keep it
+# out of the module search path while importing the installed PyTorch package.
+build_directory = Path(__file__).resolve().parent
+original_sys_path = sys.path[:]
+try:
+    sys.path[:] = [
+        entry for entry in sys.path
+        if Path(entry or os.getcwd()).resolve() != build_directory
+    ]
+    import torch
+finally:
+    sys.path[:] = original_sys_path
+
 import os
 
 print(f"PyTorch version: {torch.__version__}")

@@ -28,7 +28,8 @@ from megatron.core.dist_checkpointing.strategies.fully_parallel import \
 from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.fp8_utils import is_float8tensor, dequantize_fp8_tensor
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-from .async_utils import schedule_async_save, is_empty_async_queue
+from .async_utils import schedule_async_save, is_empty_async_queue, maybe_finalize_async_save
+from .legacy_async_save import uses_legacy_async_save
 from .global_vars import get_args
 from .global_vars import mark_recovery_to_forward_timer, start_recovery_to_forward_timer
 from .utils import unwrap_model, print_rank_0, append_to_progress_log, is_last_rank
@@ -1175,6 +1176,12 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
     start_ckpt = time()
     args = get_args()
 
+    legacy_async_save = uses_legacy_async_save(args)
+    if legacy_async_save:
+        # Defensive gate for repeated saves without an intervening optimizer
+        # step, final saves, and direct callers outside the regular train loop.
+        maybe_finalize_async_save(blocking=True)
+
     if args.async_save and not is_empty_async_queue():
         print_rank_0('WARNING: Starting a checkpoint save before previous has finished. Consider increasing the checkpoint interval.')
 
@@ -1374,7 +1381,7 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
 
     async_save_request = None
     if args.async_save:
-        if ckpt_type == CheckpointType.LEGACY:
+        if ckpt_type == CheckpointType.LEGACY and not legacy_async_save:
             raise NotImplementedError('Async checkpoint save not implemented for legacy checkpoints')
         elif ckpt_type == CheckpointType.GLOBAL and args.ckpt_format != 'torch_dist':
             raise NotImplementedError(f'Async checkpoint save not implemented for {args.ckpt_format} distributed checkpoint format')
@@ -1384,7 +1391,7 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
     # Collect args, model, RNG.
     if not torch.distributed.is_initialized() \
             or mpu.get_expert_data_parallel_rank() == 0 \
-            or ckpt_type != CheckpointType.LEGACY:
+            or ckpt_type != CheckpointType.LEGACY or legacy_async_save:
         if ckpt_type != CheckpointType.LEGACY:
             sharded_sd_metadata = _build_sharded_state_dict_metadata(args)
             if args.use_distributed_optimizer:
@@ -1484,20 +1491,47 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
             else:
                 assert ckpt_type == CheckpointType.LEGACY
                 if args.use_basic_ec:
-                    from .basic_ec_legacy import save_basic_ec_legacy_checkpoint
-                    save_basic_ec_legacy_checkpoint(state_dict, checkpoint_name, write_to_disk=ec_write_to_disk)
+                    from .basic_ec_legacy import save_basic_ec_legacy_checkpoint, prepare_basic_ec_async_save
+                    if legacy_async_save:
+                        async_save_request = prepare_basic_ec_async_save(
+                            state_dict, checkpoint_name, write_to_disk=ec_write_to_disk, model=model,
+                        )
+                    else:
+                        save_basic_ec_legacy_checkpoint(state_dict, checkpoint_name, write_to_disk=ec_write_to_disk)
                     checkpoint_name = str(Path(checkpoint_name).parent)
                 elif getattr(args, "use_concord", False):
-                    from .concord_legacy import save_concord_legacy_checkpoint
-                    save_concord_legacy_checkpoint(state_dict, checkpoint_name, write_to_disk=ec_write_to_disk)
+                    from .concord_legacy import save_concord_legacy_checkpoint, prepare_concord_async_save
+                    if legacy_async_save:
+                        async_save_request = prepare_concord_async_save(
+                            state_dict, checkpoint_name, write_to_disk=ec_write_to_disk, model=model,
+                        )
+                    else:
+                        save_concord_legacy_checkpoint(
+                            state_dict, checkpoint_name, write_to_disk=ec_write_to_disk,
+                        )
                     checkpoint_name = str(Path(checkpoint_name).parent)
                 elif getattr(args, "use_gemini_replicas", False):
-                    from .gemini_replicas_legacy import save_gemini_replicas_legacy_checkpoint
-                    save_gemini_replicas_legacy_checkpoint(state_dict, checkpoint_name, write_to_disk=ec_write_to_disk)
+                    from .gemini_replicas_legacy import (
+                        save_gemini_replicas_legacy_checkpoint,
+                        prepare_gemini_replicas_async_save,
+                    )
+                    if legacy_async_save:
+                        async_save_request = prepare_gemini_replicas_async_save(
+                            state_dict, checkpoint_name, write_to_disk=ec_write_to_disk, model=model,
+                        )
+                    else:
+                        save_gemini_replicas_legacy_checkpoint(
+                            state_dict, checkpoint_name, write_to_disk=ec_write_to_disk,
+                        )
                     checkpoint_name = str(Path(checkpoint_name).parent)
                 elif getattr(args, "use_eccheck", False):
-                    from .eccheck_legacy import save_eccheck_legacy_checkpoint
-                    save_eccheck_legacy_checkpoint(state_dict, checkpoint_name, write_to_disk=ec_write_to_disk)
+                    from .eccheck_legacy import save_eccheck_legacy_checkpoint, prepare_eccheck_async_save
+                    if legacy_async_save:
+                        async_save_request = prepare_eccheck_async_save(
+                            state_dict, checkpoint_name, write_to_disk=ec_write_to_disk, model=model,
+                        )
+                    else:
+                        save_eccheck_legacy_checkpoint(state_dict, checkpoint_name, write_to_disk=ec_write_to_disk)
                     checkpoint_name = str(Path(checkpoint_name).parent)
                 else:
                     # Save.
@@ -1535,8 +1569,14 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
                     if os.path.exists(tracker_filename):  # TODO: Make this work with MSC remote paths?
                         with open_file(tracker_filename, 'r') as f:
                             prev_iteration = int(f.read().strip())
-                with open_file(tracker_filename, 'w') as f:
-                    f.write(str(iteration))
+                if legacy_async_save:
+                    temporary_tracker = f'{tracker_filename}.{iteration}.{rank}.{os.getpid()}.tmp'
+                    with open_file(temporary_tracker, 'w') as f:
+                        f.write(str(iteration))
+                    os.replace(temporary_tracker, tracker_filename)
+                else:
+                    with open_file(tracker_filename, 'w') as f:
+                        f.write(str(iteration))
                 tensor_rank_to_print = (tensor_rank if tensor_rank is not None else mpu.get_tensor_model_parallel_rank()) + 1
                 pipeline_rank_to_print = (pipeline_rank if pipeline_rank is not None else mpu.get_pipeline_model_parallel_rank()) + 1
                 print_rank_0(f'  successfully saved checkpoint from iteration {int(iteration):7d} to {args.save} '
@@ -2488,6 +2528,9 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, load_arg='load', 
     """
     args = get_args()
     load_dir = getattr(args, load_arg)
+
+    if uses_legacy_async_save(args):
+        maybe_finalize_async_save(blocking=True)
 
     # Check for model-opt format loading
     if hasattr(args, 'load_model_opt_format') and args.load_model_opt_format:

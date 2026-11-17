@@ -38,17 +38,19 @@ from megatron.core.dist_checkpointing.strategies.state_dict_decomposer import (
 logger = getLogger(__name__)
 
 
-def _timing_max(value: float) -> float:
+def _timing_max(value: float, process_group=None) -> float:
     if not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return float(value)
-    device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+    device = "cpu" if process_group is not None else (
+        torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+    )
     tensor = torch.tensor([float(value)], dtype=torch.float64, device=device)
-    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX)
+    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX, group=process_group)
     return float(tensor.item())
 
 
-def _timing_max_dict(timings: Dict[str, float]) -> Dict[str, float]:
-    return {key: _timing_max(value) for key, value in timings.items()}
+def _timing_max_dict(timings: Dict[str, float], process_group=None) -> Dict[str, float]:
+    return {key: _timing_max(value, process_group) for key, value in timings.items()}
 
 
 _async_aggregate_parity_writer_thread: Optional[threading.Thread] = None
@@ -3114,7 +3116,7 @@ def _group_by_layer(
     return result
 
 
-def _synchronize_layer_groups(layer_groups: List[_LayerGroup]) -> List[_LayerGroup]:
+def _synchronize_layer_groups(layer_groups: List[_LayerGroup], process_group=None) -> List[_LayerGroup]:
     """Ensure all ranks in an Concord group iterate the same layer indexes."""
     if not torch.distributed.is_initialized():
         return layer_groups
@@ -3127,7 +3129,7 @@ def _synchronize_layer_groups(layer_groups: List[_LayerGroup]) -> List[_LayerGro
     rank = torch.distributed.get_rank()
     local_layer_idxs = [group.layer_idx for group in layer_groups]
     all_layer_idxs: List[Optional[List[int]]] = [None] * torch.distributed.get_world_size()
-    torch.distributed.all_gather_object(all_layer_idxs, local_layer_idxs)
+    torch.distributed.all_gather_object(all_layer_idxs, local_layer_idxs, group=process_group)
 
     union_layer_idxs: Set[int] = set(local_layer_idxs)
     for member_rank in group_members:
@@ -3164,6 +3166,7 @@ def _exchange_concord_group_metadata(
     layer_order: List[str],
     layer_metadata: Dict[str, Dict[str, Any]],
     optimizer_layer_map: Optional[Dict[str, int]] = None,
+    process_group=None,
 ) -> Tuple[
     Dict[int, List[Any]],
     Dict[int, List[str]],
@@ -3179,7 +3182,7 @@ def _exchange_concord_group_metadata(
     }
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         gathered: List[Any] = [None] * torch.distributed.get_world_size()
-        torch.distributed.all_gather_object(gathered, local_pkg)
+        torch.distributed.all_gather_object(gathered, local_pkg, group=process_group)
     else:
         gathered = [local_pkg]
 
@@ -3773,6 +3776,8 @@ def _save_concord_stripe_files(
 
 def wait_for_concord_parity_flush() -> None:
     """Drain Concord save-side parity work before in-process recovery."""
+    from .legacy_async_save import get_legacy_async_save_manager
+    get_legacy_async_save_manager("Concord").maybe_finalize(blocking=True)
     _wait_previous_async_writers(debug=_concord_debug_enabled())
     native = ConcordManager().get_native()
     if native is not None and hasattr(native, "wait_parity_flush"):
@@ -4094,8 +4099,55 @@ def _prepare_and_submit_aggregate_parity(
     return context, summary
 
 
+def prepare_concord_async_save(state_dict, checkpoint_name, write_to_disk=True, model=()):
+    from megatron.training import get_args
+    from .legacy_async_save import (
+        LegacyAsyncSaveRequest, capture_legacy_save_state,
+        get_legacy_async_save_manager, validate_legacy_async_save,
+    )
+
+    args = get_args()
+    validate_legacy_async_save(args)
+    async_manager = get_legacy_async_save_manager("Concord")
+    if not async_manager.is_empty():
+        raise RuntimeError("Drain the previous Concord save before capturing another generation")
+    # Initialization can communicate on the training group and is foreground-only.
+    manager = ConcordManager()
+    manager.init_concord_if_enabled()
+    native = manager.get_native()
+    if native is None:
+        raise RuntimeError("Concord native module is unavailable for async save")
+    if not getattr(native, "async_save_gil_safe", lambda: False)():
+        raise RuntimeError(
+            "Concord --async-save requires the updated native GIL bindings. "
+            "Run python3 setup_simple_concord.py build_ext --inplace in "
+            "megatron/core/dist_checkpointing/strategies"
+        )
+    _wait_previous_async_writers(debug=_concord_debug_enabled())
+    process_group = async_manager.initialize_communication(
+        timeout_seconds=getattr(args, "distributed_timeout_minutes", 10) * 60,
+    )
+    captured = capture_legacy_save_state(state_dict, model)
+    device = torch.cuda.current_device()
+    source_ready = torch.cuda.Event()
+    source_ready.record(torch.cuda.current_stream())
+    save_stream = torch.cuda.Stream(device=device)
+
+    def run_save():
+        with torch.cuda.device(device), torch.cuda.stream(save_stream):
+            save_stream.wait_event(source_ready)
+            save_concord_legacy_checkpoint(
+                captured, checkpoint_name, write_to_disk=write_to_disk,
+                process_group=process_group, complete_save=True,
+            )
+            save_stream.synchronize()
+
+    return LegacyAsyncSaveRequest(run_save, iteration=state_dict.get("iteration"), scheme="Concord")
+
+
 def save_concord_legacy_checkpoint(
-    state_dict: Dict[str, Any], checkpoint_name: str, write_to_disk: bool = True
+    state_dict: Dict[str, Any], checkpoint_name: str, write_to_disk: bool = True,
+    process_group=None, complete_save=False,
 ) -> None:
     """Write concord_main_rank*.pt + layer-wise source/parity shards."""
     t0 = time.time()
@@ -4107,7 +4159,8 @@ def save_concord_legacy_checkpoint(
 
     args = get_args()
     _dbg = getattr(args, "concord_debug", False)
-    _use_async_parity = getattr(args, 'concord_async_parity', False)
+    # Whole-checkpoint async jobs always include P2 transfer and file writes.
+    _use_async_parity = bool(getattr(args, 'concord_async_parity', False) and not complete_save)
     concord_gdr = bool(getattr(args, "concord_gdr", False))
 
     # Drain the previous generation before touching native timing/mirror state or
@@ -4179,7 +4232,7 @@ def save_concord_legacy_checkpoint(
         optimizer_layer_map=optimizer_layer_map,
         optimizer_model_key_map=_build_optimizer_model_key_map(state_dict),
     )
-    layer_groups = _synchronize_layer_groups(layer_groups)
+    layer_groups = _synchronize_layer_groups(layer_groups, process_group=process_group)
     save_group_s = time.time() - t0
     n_tensors = len(decomposed.tensor_data)
     del decomposed.tensor_data  # GPU refs now held by per-layer groups
@@ -4198,7 +4251,7 @@ def save_concord_legacy_checkpoint(
         logger.info(f"CONCORD save timing: layer group+manager init {time.time()-t0:.3f}s")
 
     # 4.5 Compute per-layer adaptive block sizes (first save, cached thereafter)
-    manager.compute_layer_block_sizes(layer_groups)
+    manager.compute_layer_block_sizes(layer_groups, process_group=process_group)
 
     if _dbg:
         n_src_total = (n - 1) * int(manager.concord_k)
@@ -4264,7 +4317,7 @@ def save_concord_legacy_checkpoint(
     if world_size > 1:
         if trace_save:
             logger.info("CONCORD save trace rank=%d: before pre-encode barrier", rank)
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
         if trace_save:
             logger.info("CONCORD save trace rank=%d: after pre-encode barrier", rank)
     e2e_t0 = time.time()
@@ -4275,6 +4328,7 @@ def save_concord_legacy_checkpoint(
     distributed_common_keys = set()
     encode_results: List[_LayerEncodeResult] = []
     prep_stream = torch.cuda.Stream()
+    prep_stream.wait_stream(torch.cuda.current_stream())
     pack_total_s = 0.0
     source_address_setup_total_s = 0.0
     submit_total_s = 0.0
@@ -4334,7 +4388,7 @@ def save_concord_legacy_checkpoint(
             raise RuntimeError("CONCORD_LAYER_EXCHANGE_LANES must be positive")
         reduce_device = (
             "cuda"
-            if torch.distributed.is_initialized() and torch.distributed.get_backend() == "nccl"
+            if torch.distributed.is_initialized() and torch.distributed.get_backend(process_group) == "nccl"
             else "cpu"
         )
         chunk_min = torch.tensor(exchange_chunk_mb, dtype=torch.int64, device=reduce_device)
@@ -4344,12 +4398,12 @@ def save_concord_legacy_checkpoint(
         order_min = torch.tensor(layer_frontier_order_id, dtype=torch.int64, device=reduce_device)
         order_max = order_min.clone()
         if torch.distributed.is_initialized():
-            torch.distributed.all_reduce(chunk_min, op=torch.distributed.ReduceOp.MIN)
-            torch.distributed.all_reduce(chunk_max, op=torch.distributed.ReduceOp.MAX)
-            torch.distributed.all_reduce(lanes_min, op=torch.distributed.ReduceOp.MIN)
-            torch.distributed.all_reduce(lanes_max, op=torch.distributed.ReduceOp.MAX)
-            torch.distributed.all_reduce(order_min, op=torch.distributed.ReduceOp.MIN)
-            torch.distributed.all_reduce(order_max, op=torch.distributed.ReduceOp.MAX)
+            torch.distributed.all_reduce(chunk_min, op=torch.distributed.ReduceOp.MIN, group=process_group)
+            torch.distributed.all_reduce(chunk_max, op=torch.distributed.ReduceOp.MAX, group=process_group)
+            torch.distributed.all_reduce(lanes_min, op=torch.distributed.ReduceOp.MIN, group=process_group)
+            torch.distributed.all_reduce(lanes_max, op=torch.distributed.ReduceOp.MAX, group=process_group)
+            torch.distributed.all_reduce(order_min, op=torch.distributed.ReduceOp.MIN, group=process_group)
+            torch.distributed.all_reduce(order_max, op=torch.distributed.ReduceOp.MAX, group=process_group)
         if int(chunk_min.item()) != int(chunk_max.item()):
             raise RuntimeError(
                 "CONCORD_LAYER_EXCHANGE_CHUNK_MB must match across all distributed ranks"
@@ -4375,7 +4429,7 @@ def save_concord_legacy_checkpoint(
                 local_max_send_sge, dtype=torch.int32, device=reduce_device
             )
             if torch.distributed.is_initialized():
-                torch.distributed.all_reduce(max_sge_tensor, op=torch.distributed.ReduceOp.MIN)
+                torch.distributed.all_reduce(max_sge_tensor, op=torch.distributed.ReduceOp.MIN, group=process_group)
             effective_max_send_sge = int(max_sge_tensor.item())
 
     prepared_layers: List[Dict[str, Any]] = []
@@ -4704,7 +4758,7 @@ def save_concord_legacy_checkpoint(
                     )
             if world_size > 1:
                 # Ensure every rank has prepared receives before sends can start.
-                torch.distributed.barrier()
+                torch.distributed.barrier(group=process_group)
 
         def _recv_worker(peer_key: Tuple[int, int], q: queue.Queue) -> None:
             while True:
@@ -5573,10 +5627,10 @@ def save_concord_legacy_checkpoint(
             _release_aggregate_parity_context(aggregate_parity_context)
             aggregate_parity_context["finished"] = True
         network_encode_s += aggregate_parity_sync_foreground_s
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and process_group is None:
         torch.cuda.synchronize()
     if world_size > 1:
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
     has_native_timing = hasattr(native, "get_ft_timing_stats")
     native_timing = native.get_ft_timing_stats() if has_native_timing else {}
     if has_native_timing:
@@ -5726,7 +5780,7 @@ def save_concord_legacy_checkpoint(
                 "mirror_bytes_failed": native_timing.get("mirror_bytes_failed", 0.0),
             }
         )
-    summary = _timing_max_dict(summary_fields)
+    summary = _timing_max_dict(summary_fields, process_group=process_group)
     if rank == 0:
         mirror_kinds = {
             manager.get_layer_stripe_bufs(result.layer_idx).mirror_buffer_kind
@@ -5956,7 +6010,7 @@ def save_concord_legacy_checkpoint(
                 layer_main,
             )
 
-    torch.distributed.barrier()
+    torch.distributed.barrier(group=process_group)
 
     # 6. Write metadata-only main file (data_len=0; tensor payload lives in layer CNBK shards).
     main_file = checkpoint_dir / f"concord_main_rank{rank}.pt"
@@ -5977,6 +6031,7 @@ def save_concord_legacy_checkpoint(
                 local_layer_order,
                 local_layer_metadata,
                 optimizer_layer_map,
+                process_group=process_group,
             )
         )
         all_actual_tensor_sizes = {
@@ -6055,7 +6110,7 @@ def save_concord_legacy_checkpoint(
     del _global_offsets
 
     if world_size > 1:
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
 
     if _dbg:
         logger.info(
@@ -9056,6 +9111,8 @@ def _teardown_concord_after_training() -> None:
     args = get_args()
     if not getattr(args, "use_concord", False):
         return
+    from .legacy_async_save import get_legacy_async_save_manager
+    get_legacy_async_save_manager("Concord").maybe_finalize(blocking=True)
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
     debug = _concord_debug_enabled()
     if debug:

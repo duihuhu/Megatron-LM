@@ -28,6 +28,7 @@ from megatron.training import get_adlr_autoresume, get_args, get_tensorboard_wri
 from megatron.training import inprocess_restart
 from megatron.training.arguments import parse_args, validate_args
 from megatron.training.async_utils import init_persistent_async_worker
+from megatron.training.legacy_async_save import uses_legacy_async_save
 from megatron.training.checkpointing import load_args_from_checkpoint
 from megatron.training.global_vars import set_global_variables
 from megatron.training.yaml_arguments import validate_yaml
@@ -79,7 +80,7 @@ def initialize_megatron(
         )
         load_args_from_checkpoint(args)
 
-    if args.async_save and args.use_persistent_ckpt_worker:
+    if args.async_save and args.use_persistent_ckpt_worker and not uses_legacy_async_save(args):
         init_persistent_async_worker()
 
     if args.yaml_cfg is not None:

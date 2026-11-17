@@ -37,17 +37,19 @@ def _allocate_pinned_uint8_buffer(size_bytes: int) -> torch.Tensor:
     return allocate_hugepage_tensor(size_bytes, fallback_pin_memory=torch.cuda.is_available())
 
 
-def _timing_max(value: float) -> float:
+def _timing_max(value: float, process_group=None) -> float:
     if not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return float(value)
-    device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+    device = "cpu" if process_group is not None else (
+        torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+    )
     tensor = torch.tensor([float(value)], dtype=torch.float64, device=device)
-    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX)
+    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX, group=process_group)
     return float(tensor.item())
 
 
-def _timing_max_dict(timings: Dict[str, float]) -> Dict[str, float]:
-    return {key: _timing_max(value) for key, value in timings.items()}
+def _timing_max_dict(timings: Dict[str, float], process_group=None) -> Dict[str, float]:
+    return {key: _timing_max(value, process_group) for key, value in timings.items()}
 
 
 def _basic_ec_inprocess_workspace_enabled(args) -> bool:
@@ -138,7 +140,7 @@ def _tensor_schema_fingerprint(metadata: List[TensorMetadata]) -> tuple:
 
 
 def _build_global_registry(
-    local_metadata: List[TensorMetadata], local_non_tensor: Dict[str, Any]
+    local_metadata: List[TensorMetadata], local_non_tensor: Dict[str, Any], process_group=None,
 ) -> Tuple[Dict[int, List[TensorMetadata]], Dict[int, Dict[str, Any]]]:
     if not torch.distributed.is_initialized():
         return {0: local_metadata}, {0: local_non_tensor}
@@ -146,16 +148,17 @@ def _build_global_registry(
     world_size = torch.distributed.get_world_size()
     rank = torch.distributed.get_rank()
     cache_key = (world_size, rank, _tensor_schema_fingerprint(local_metadata))
-    if cache_key in _BUILD_GLOBAL_REGISTRY_CACHE:
+    if process_group is None and cache_key in _BUILD_GLOBAL_REGISTRY_CACHE:
         return _BUILD_GLOBAL_REGISTRY_CACHE[cache_key]
 
     gathered_meta: List[Any] = [None for _ in range(world_size)]
     gathered_non_tensor: List[Any] = [None for _ in range(world_size)]
-    torch.distributed.all_gather_object(gathered_meta, local_metadata)
-    torch.distributed.all_gather_object(gathered_non_tensor, local_non_tensor)
+    torch.distributed.all_gather_object(gathered_meta, local_metadata, group=process_group)
+    torch.distributed.all_gather_object(gathered_non_tensor, local_non_tensor, group=process_group)
     rank_metadata = {r: gathered_meta[r] for r in range(world_size)}
     rank_non_tensor = {r: gathered_non_tensor[r] for r in range(world_size)}
-    _BUILD_GLOBAL_REGISTRY_CACHE[cache_key] = (rank_metadata, rank_non_tensor)
+    if process_group is None:
+        _BUILD_GLOBAL_REGISTRY_CACHE[cache_key] = (rank_metadata, rank_non_tensor)
     return rank_metadata, rank_non_tensor
 
 
@@ -965,23 +968,21 @@ def _encode_with_native(
     active_event = buffers.get("buffer_poller_active_event")
     poll_and_release = buffers.get("poll_and_release_buffers")
 
+    def get_free_buffer(free_queue):
+        while True:
+            getattr(manager._basic_ec_native, "check_save_error", lambda: None)()
+            if poll_and_release is not None:
+                poll_and_release()
+            try:
+                return free_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
     def get_free_data_buffer():
-        if poll_and_release is not None:
-            poll_and_release()
-        try:
-            return free_data_queue.get(timeout=5.0)
-        except queue.Empty:
-            logger.error("BasicEC legacy: timeout waiting for free data buffer")
-            return free_data_queue.get()
+        return get_free_buffer(free_data_queue)
 
     def get_free_parity_buffer():
-        if poll_and_release is not None:
-            poll_and_release()
-        try:
-            return free_parity_queue.get(timeout=5.0)
-        except queue.Empty:
-            logger.error("BasicEC legacy: timeout waiting for free parity buffer")
-            return free_parity_queue.get()
+        return get_free_buffer(free_parity_queue)
 
     pipeline_total_bytes = basic_ec_blocks["pipeline_size"]
     aligned_block_size = basic_ec_blocks["aligned_size"]
@@ -1136,8 +1137,8 @@ def _encode_with_native(
         native.submit_send_sentinels(num_sends=num_recv)
         native.submit_recv_sentinels(num_recvs=num_recv)
         native.wait_for_encoding_completion()
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if d2h_stream is not None:
+            d2h_stream.synchronize()
     finally:
         if active_event is not None:
             active_event.clear()
@@ -2708,8 +2709,23 @@ def load_basic_ec_legacy_checkpoint_hardware_recovery(
     return state_dict
 
 
+def prepare_basic_ec_async_save(state_dict, checkpoint_name, write_to_disk=True, model=()):
+    from .legacy_async_save import prepare_legacy_async_save
+
+    manager = BasicECManager()
+    return prepare_legacy_async_save(
+        state_dict, checkpoint_name, scheme="BasicEC",
+        initialize=manager.init_basic_ec_if_enabled,
+        get_native=lambda: manager._basic_ec_native,
+        save_fn=save_basic_ec_legacy_checkpoint,
+        build_command="Rebuild with bash megatron/core/dist_checkpointing/strategies/build_clean_basic_ec.sh",
+        write_to_disk=write_to_disk, model=model,
+    )
+
+
 def save_basic_ec_legacy_checkpoint(
-    state_dict: Dict[str, Any], checkpoint_name: str, write_to_disk: bool = True
+    state_dict: Dict[str, Any], checkpoint_name: str, write_to_disk: bool = True,
+    process_group=None,
 ) -> None:
     """Save a legacy BasicEC checkpoint with native encoding."""
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
@@ -2752,7 +2768,7 @@ def save_basic_ec_legacy_checkpoint(
             )
         )
 
-    rank_metadata, _ = _build_global_registry(local_tensor_metadata, {})
+    rank_metadata, _ = _build_global_registry(local_tensor_metadata, {}, process_group=process_group)
 
     blocks = _allocate_basic_ec_blocks(manager, rank_metadata)
 
@@ -2760,7 +2776,7 @@ def save_basic_ec_legacy_checkpoint(
         manager.register_buffer(tensor_buffer)
 
     if world_size > 1:
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
     e2e_t0 = time.time()
 
     encode_t0 = time.time()
@@ -2777,7 +2793,7 @@ def save_basic_ec_legacy_checkpoint(
     native_timing = _native_ft_timing(manager._basic_ec_native)
     e2e_s = time.time() - e2e_t0
     if world_size > 1:
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
     summary = _timing_max_dict(
         {
             "e2e_s": e2e_s,
@@ -2785,7 +2801,7 @@ def save_basic_ec_legacy_checkpoint(
             "network_encode_s": network_encode_s,
             "net_s": native_timing["net_s"],
             "encode_s": native_timing["encode_s"],
-        }
+        }, process_group=process_group,
     )
     byte_summary = _timing_max_dict(
         {
@@ -2793,7 +2809,7 @@ def save_basic_ec_legacy_checkpoint(
             "recv_bytes": native_timing.get("recv_bytes", 0.0),
             "send_tasks": native_timing.get("send_tasks", 0.0),
             "recv_tasks": native_timing.get("recv_tasks", 0.0),
-        }
+        }, process_group=process_group,
     )
     if rank == 0:
         logger.info(
@@ -2821,4 +2837,4 @@ def save_basic_ec_legacy_checkpoint(
         )
 
     if world_size > 1:
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)

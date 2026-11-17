@@ -197,7 +197,7 @@ class ConcordManager:
             return 0
         return (total_bytes + bs - 1) // bs
 
-    def compute_layer_block_sizes(self, layer_groups) -> None:
+    def compute_layer_block_sizes(self, layer_groups, process_group=None) -> None:
         """All_gather per-layer sizes across world, keep max in my group."""
         if self._layer_block_sizes is not None:
             return
@@ -226,7 +226,7 @@ class ConcordManager:
 
         # Exchange across all ranks
         all_group_sizes = [None] * ws
-        torch.distributed.all_gather_object(all_group_sizes, my_sizes)
+        torch.distributed.all_gather_object(all_group_sizes, my_sizes, group=process_group)
 
         # For each of my layers, compute max across group members
         if self.group_member_ranks is None:

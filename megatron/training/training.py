@@ -125,6 +125,7 @@ from megatron.core.num_microbatches_calculator import (
 )
 
 from .async_utils import maybe_finalize_async_save
+from .legacy_async_save import uses_legacy_async_save
 from .utils import (
     append_to_progress_log,
     calc_params_l2_norm,
@@ -1845,6 +1846,12 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         unwrapped_model.cancel_gradients_last_layer(args.curr_iteration)
 
     # Update parameters.
+
+    if uses_legacy_async_save(args):
+        # Shared weights, FP32 master parameters, Adam moments and loss scale
+        # must remain unchanged until the previous complete checkpoint commits.
+        # This covers both normal and layer-wise optimizer entry points below.
+        maybe_finalize_async_save(blocking=True)
 
     if concord_async_debug:
         logger.info(

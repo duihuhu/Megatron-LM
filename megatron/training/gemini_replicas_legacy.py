@@ -36,24 +36,26 @@ from megatron.training.legacy_io_utils import pin_payload_tensor_buffer_if_avail
 logger = getLogger(__name__)
 
 
-def _timing_max(value: float) -> float:
+def _timing_max(value: float, process_group=None) -> float:
     if not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return float(value)
-    device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+    device = "cpu" if process_group is not None else (
+        torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+    )
     tensor = torch.tensor([float(value)], dtype=torch.float64, device=device)
-    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX)
+    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX, group=process_group)
     return float(tensor.item())
 
 
-def _timing_max_dict(timings: Dict[str, float]) -> Dict[str, float]:
-    return {key: _timing_max(value) for key, value in timings.items()}
+def _timing_max_dict(timings: Dict[str, float], process_group=None) -> Dict[str, float]:
+    return {key: _timing_max(value, process_group) for key, value in timings.items()}
 
 
-def _timed_barrier() -> float:
+def _timed_barrier(process_group=None) -> float:
     if not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return 0.0
     start = time.time()
-    torch.distributed.barrier()
+    torch.distributed.barrier(group=process_group)
     return time.time() - start
 
 
@@ -89,29 +91,19 @@ def _checkpoint_dir_from_path(checkpoint_name: str) -> Path:
     return checkpoint_path if checkpoint_path.suffix == "" else checkpoint_path.parent
 
 
-_BUILD_GLOBAL_REGISTRY_CACHE: Dict[tuple, tuple] = {}
-
-
-def _build_global_registry(
-    local_metadata: List[TensorMetadata], local_non_tensor: Dict[str, Any]
-) -> Tuple[Dict[int, List[TensorMetadata]], Dict[int, Dict[str, Any]]]:
-    if not torch.distributed.is_initialized():
-        return {0: local_metadata}, {0: local_non_tensor}
-
-    world_size = torch.distributed.get_world_size()
-    total_bytes = tensor_layout_size(local_metadata)
-    cache_key = (world_size, len(local_metadata), total_bytes)
-    if cache_key in _BUILD_GLOBAL_REGISTRY_CACHE:
-        return _BUILD_GLOBAL_REGISTRY_CACHE[cache_key]
-
-    gathered_meta: List[Any] = [None for _ in range(world_size)]
-    gathered_non_tensor: List[Any] = [None for _ in range(world_size)]
-    torch.distributed.all_gather_object(gathered_meta, local_metadata)
-    torch.distributed.all_gather_object(gathered_non_tensor, local_non_tensor)
-    rank_metadata = {r: gathered_meta[r] for r in range(world_size)}
-    rank_non_tensor = {r: gathered_non_tensor[r] for r in range(world_size)}
-    _BUILD_GLOBAL_REGISTRY_CACHE[cache_key] = (rank_metadata, rank_non_tensor)
-    return rank_metadata, rank_non_tensor
+def _exchange_save_metadata(local_metadata, non_tensor_data, flat_key_roots, process_group=None):
+    # Non-tensor state includes iteration/scheduler/args and MUST be exchanged
+    # afresh for every generation, including the metadata stored in replicas.
+    payload = (local_metadata, non_tensor_data, list(flat_key_roots or ()))
+    gathered = [payload]
+    if torch.distributed.is_initialized():
+        gathered = [None] * torch.distributed.get_world_size(process_group)
+        torch.distributed.all_gather_object(gathered, payload, group=process_group)
+    return (
+        {rank: item[0] for rank, item in enumerate(gathered)},
+        {rank: item[1] for rank, item in enumerate(gathered)},
+        {rank: item[2] for rank, item in enumerate(gathered)},
+    )
 
 
 def _tensor_infos_to_local_metadata(rank: int, tensor_infos: List[Any]) -> List[TensorMetadata]:
@@ -191,22 +183,58 @@ def state_dict_from_gemini_replicas_main_metadata_only(
 # Save
 # ---------------------------------------------------------------------------
 
-# Meta exchange cache: tensor_infos (shapes, keys, dtypes) and slimmed
-# non_tensor_data are identical across iterations for a fixed model.
-# Cache the first exchange to avoid repeated NCCL all_gather_object calls.
-_cached_rank_metadata: Optional[Dict[int, List[TensorMetadata]]] = None
-_cached_rank_non_tensor: Optional[Dict[int, Dict[str, Any]]] = None
-_cached_rank_flat_key_roots: Optional[Dict[int, list]] = None
-_cached_rank_tensor_infos: Optional[Dict[int, list]] = None
+def prepare_gemini_replicas_async_save(
+    state_dict, checkpoint_name, write_to_disk=True, model=(),
+):
+    from megatron.training import get_args
+    from .gemini_async_save import (
+        GeminiAsyncSaveRequest, capture_gemini_save_state,
+        get_gemini_async_save_manager, validate_gemini_async_save,
+    )
+
+    args = get_args()
+    validate_gemini_async_save(args)
+    async_manager = get_gemini_async_save_manager()
+    if not async_manager.is_empty():
+        raise RuntimeError("Drain the previous Gemini save before capturing another generation")
+    # Native initialization can issue training-group collectives. Do it only
+    # on the main thread, before any concurrent training/save work starts.
+    manager = GeminiReplicasManager()
+    manager.init_gemini_replicas_if_enabled()
+    native = manager.get_native_module()
+    if native is None:
+        raise RuntimeError("Gemini Replicas native module is unavailable for async save")
+    if not getattr(native, "async_save_gil_safe", lambda: False)():
+        raise RuntimeError(
+            "Gemini --async-save requires the updated native GIL bindings. "
+            "Run bash megatron/core/dist_checkpointing/strategies/build_gemini_replicas.sh"
+        )
+    process_group = async_manager.initialize_communication(
+        timeout_seconds=getattr(args, "distributed_timeout_minutes", 10) * 60,
+    )
+    captured = capture_gemini_save_state(state_dict, model)
+    device = torch.cuda.current_device()
+    source_ready = torch.cuda.Event()
+    source_ready.record(torch.cuda.current_stream())
+    save_stream = torch.cuda.Stream(device=device)
+
+    def run_save():
+        with torch.cuda.device(device), torch.cuda.stream(save_stream):
+            save_stream.wait_event(source_ready)
+            save_gemini_replicas_legacy_checkpoint(
+                captured, checkpoint_name, write_to_disk=write_to_disk,
+                process_group=process_group,
+            )
+            save_stream.synchronize()
+
+    return GeminiAsyncSaveRequest(run_save, iteration=state_dict.get("iteration"))
 
 
 def save_gemini_replicas_legacy_checkpoint(
-    state_dict: Dict[str, Any], checkpoint_name: str, write_to_disk: bool = True
+    state_dict: Dict[str, Any], checkpoint_name: str, write_to_disk: bool = True,
+    process_group=None,
 ) -> None:
     """Save a legacy Gemini Replicas checkpoint and distribute its replicas."""
-    global _cached_rank_metadata, _cached_rank_non_tensor
-    global _cached_rank_flat_key_roots, _cached_rank_tensor_infos
-
     from megatron.training import get_args
 
     args = get_args()
@@ -291,32 +319,14 @@ def save_gemini_replicas_legacy_checkpoint(
         logger.info(f"GEMINI save timing: RDMA reg tensor {rdma_reg_s:.3f}s")
 
     metadata_start = time.time()
-    if _cached_rank_tensor_infos is None:
-        rank_metadata, rank_non_tensor = _build_global_registry(
-            local_tensor_metadata, decomposed.non_tensor_data
-        )
-
-        my_flat_key_roots = list(decomposed.flat_key_roots) if decomposed.flat_key_roots else []
-        all_meta: List[Any] = [None for _ in range(world_size)]
-        torch.distributed.all_gather_object(all_meta, (my_flat_key_roots, local_tensor_metadata))
-        rank_flat_key_roots = {r: all_meta[r][0] for r in range(world_size)}
-        rank_tensor_infos = {r: all_meta[r][1] for r in range(world_size)}
-
-        _cached_rank_metadata = rank_metadata
-        _cached_rank_non_tensor = rank_non_tensor
-        _cached_rank_flat_key_roots = rank_flat_key_roots
-        _cached_rank_tensor_infos = rank_tensor_infos
-        metadata_s = time.time() - metadata_start
-        if debug_enabled:
-            logger.info(f"GEMINI save timing: metadata exchange (first) {metadata_s:.3f}s")
-    else:
-        rank_metadata = _cached_rank_metadata
-        rank_non_tensor = _cached_rank_non_tensor
-        rank_flat_key_roots = _cached_rank_flat_key_roots
-        rank_tensor_infos = _cached_rank_tensor_infos
-        metadata_s = time.time() - metadata_start
-        if debug_enabled:
-            logger.info(f"GEMINI save timing: metadata exchange (cached) {metadata_s:.3f}s")
+    rank_metadata, rank_non_tensor, rank_flat_key_roots = _exchange_save_metadata(
+        local_tensor_metadata, decomposed.non_tensor_data, decomposed.flat_key_roots,
+        process_group=process_group,
+    )
+    rank_tensor_infos = rank_metadata
+    metadata_s = time.time() - metadata_start
+    if debug_enabled:
+        logger.info(f"GEMINI save timing: metadata exchange {metadata_s:.3f}s")
 
     # Compute buffer sizes from the exchanged metadata.
     rank_sizes = {r: tensor_layout_size(rank_metadata[r]) for r in range(world_size)}
@@ -400,11 +410,12 @@ def save_gemini_replicas_legacy_checkpoint(
     native = manager._gemini_replicas_native
     native.reset_exchange_state()
     if world_size > 1:
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
     e2e_t0 = time.time()
 
     pack_t0 = time.time()
     d2h_stream = torch.cuda.Stream()
+    d2h_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(d2h_stream):
         for i, (info, tensor) in enumerate(zip(decomposed.tensor_infos, decomposed.tensor_data)):
             tensor_bytes = info.size_bytes
@@ -543,10 +554,10 @@ def save_gemini_replicas_legacy_checkpoint(
             native.get_exchange_stats() if hasattr(native, "get_exchange_stats") else {}
         )
     e2e_s = time.time() - e2e_t0
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and process_group is None:
         torch.cuda.synchronize()
     if world_size > 1:
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
     if debug_enabled:
         logger.info(
             "Gemini Replicas legacy save rank %d: C++ exchange done "
@@ -565,7 +576,8 @@ def save_gemini_replicas_legacy_checkpoint(
             "mirror_d2h_s": mirror_d2h_s,
             "network_encode_s": _exchange_elapsed,
             "native_net_s": float(exchange_stats.get("net_s", 0.0)),
-        }
+        },
+        process_group=process_group,
     )
     byte_summary = _timing_max_dict(
         {
@@ -576,7 +588,8 @@ def save_gemini_replicas_legacy_checkpoint(
             "mirror_tasks": float(exchange_stats.get("mirror_tasks", 0.0)),
             "mirror_bytes": float(exchange_stats.get("mirror_bytes", 0.0)),
             "mirror_d2h_busy_s": float(exchange_stats.get("mirror_d2h_busy_s", 0.0)),
-        }
+        },
+        process_group=process_group,
     )
     if rank == 0:
         if is_hugepage_cuda_registered(tensor_buffer):
@@ -685,7 +698,7 @@ def save_gemini_replicas_legacy_checkpoint(
             b = b.contiguous()
         replica_tasks.append((str(replica_file), meta_bytes, memoryview(b.numpy())))
 
-    _timed_barrier()
+    _timed_barrier(process_group)
 
     if write_to_disk:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -712,6 +725,11 @@ def save_gemini_replicas_legacy_checkpoint(
                 )
             for f in futs:
                 f.result()
+
+    # This GPU buffer is per-save, unlike the manager-owned reusable CPU
+    # buffers. Release its MR only after network, mirror and all file I/O finish.
+    if manager.use_rdma and manager.use_gdr:
+        manager.unregister_buffer(gpu_tensor_buffer)
 
 
 def _write_replica_file(path, magic, meta_bytes, mv):

@@ -365,6 +365,8 @@ def validate_args(args, defaults={}):
         raise RuntimeError(
             "Legacy checkpoint schemes require --ckpt-format torch."
         )
+    from .legacy_async_save import validate_legacy_async_save
+    validate_legacy_async_save(args)
     if (
         getattr(args, "concord_hw_early_optimizer", False)
         and getattr(args, "concord_hw_optimizer_overlap", False)

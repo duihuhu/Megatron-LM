@@ -9,6 +9,10 @@ import logging
 from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue, AsyncRequest
 from megatron.training import get_args
 from megatron.training.utils import print_rank_0
+from .legacy_async_save import (
+    LegacyAsyncSaveRequest, get_legacy_async_save_manager, legacy_async_saves_empty,
+    get_legacy_async_save_scheme,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +34,10 @@ def schedule_async_save(async_request: AsyncRequest):
     Args:
         async_request (AsyncRequest): the async save request.
     """
-    _async_calls_queue.schedule_async_request(async_request)
+    if isinstance(async_request, LegacyAsyncSaveRequest):
+        get_legacy_async_save_manager(async_request.scheme).schedule(async_request)
+    else:
+        _async_calls_queue.schedule_async_request(async_request)
 
 
 def maybe_finalize_async_save(blocking: bool = False, terminate=False):
@@ -45,6 +52,14 @@ def maybe_finalize_async_save(blocking: bool = False, terminate=False):
     """
     args = get_args()
     if not args.async_save:
+        return
+
+    scheme = get_legacy_async_save_scheme(args)
+    if scheme is not None:
+        manager = get_legacy_async_save_manager(scheme)
+        manager.maybe_finalize(blocking=blocking)
+        if terminate:
+            manager.close()
         return
 
     if blocking and not is_empty_async_queue():
@@ -62,4 +77,5 @@ def is_empty_async_queue() -> bool:
     Returns:
         bool: True if there is any ongoing async call.
     """
-    return _async_calls_queue.get_num_unfinalized_calls() == 0
+    return (legacy_async_saves_empty()
+            and _async_calls_queue.get_num_unfinalized_calls() == 0)

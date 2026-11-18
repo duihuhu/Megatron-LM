@@ -1388,10 +1388,13 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
 
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
 
+    # Replica/EC saves exchange metadata and payloads across the entire world,
+    # including data-parallel copies, for both sync and async execution.
+    # Ordinary legacy file saves still need only expert-DP rank zero.
     # Collect args, model, RNG.
     if not torch.distributed.is_initialized() \
             or mpu.get_expert_data_parallel_rank() == 0 \
-            or ckpt_type != CheckpointType.LEGACY or legacy_async_save:
+            or ckpt_type != CheckpointType.LEGACY or ec_legacy_checkpointing:
         if ckpt_type != CheckpointType.LEGACY:
             sharded_sd_metadata = _build_sharded_state_dict_metadata(args)
             if args.use_distributed_optimizer:

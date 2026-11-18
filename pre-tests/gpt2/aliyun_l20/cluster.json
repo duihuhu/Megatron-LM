@@ -1,0 +1,39 @@
+{
+  "name": "aliyun-hangzhou-b-l20",
+  "region": "cn-hangzhou",
+  "zone": "cn-hangzhou-b",
+  "user": "root",
+  "port": 22,
+  "identity_file": "~/.ssh/id_rsa",
+  "known_hosts": "local/aliyun-l20-20261118-b/known_hosts",
+  "local_cache": "local/aliyun-l20-20261118-b",
+  "remote_repo": "/workspace/tfm-gemini-benchmark/Megatron-LM",
+  "gpus_per_node": 8,
+  "available_gpus_per_node": 8,
+  "nodes": [
+    {
+      "rank": 0,
+      "instance_id": "i-bp1gb65hbmh95i3hglm3",
+      "public_ip": "120.26.174.7",
+      "private_ip": "172.29.145.32"
+    },
+    {
+      "rank": 1,
+      "instance_id": "i-bp1gb65hbmh95i3hglm4",
+      "public_ip": "8.136.228.179",
+      "private_ip": "172.29.145.34"
+    },
+    {
+      "rank": 2,
+      "instance_id": "i-bp1gb65hbmh95i3hglm5",
+      "public_ip": "121.41.193.23",
+      "private_ip": "172.29.145.29"
+    },
+    {
+      "rank": 3,
+      "instance_id": "i-bp1gb65hbmh95i3hglm6",
+      "public_ip": "218.244.144.71",
+      "private_ip": "172.29.145.28"
+    }
+  ]
+}

@@ -469,9 +469,10 @@ class ECCHECKManager:
             args = input_args()
             self.use_eccheck = args.use_eccheck
             self.use_rdma = getattr(args, 'use_rdma', False)
-
             if not getattr(args, 'use_eccheck', False):
                 return
+            from .fabric_config import validate_transport
+            validate_transport(self.use_rdma, scheme="eccheck")
 
             # Check if distributed environment is initialized
             if not torch.distributed.is_initialized():
@@ -490,6 +491,8 @@ class ECCHECKManager:
         except Exception as e:
             logger.warning(f"ECCheck: Failed to initialize during manager initialization: {e}")
             self._eccheck_native = None
+            if os.environ.get("CKPT_RDMA_BACKEND", "verbs") != "verbs":
+                raise
 
     def _init_eccheck_native(self):
         """Initialize ECCheck C++ native module."""
@@ -812,12 +815,16 @@ class ECCHECKManager:
                 "ECCheck functionality will not work"
             )
             self._eccheck_native = None
+            if os.environ.get("CKPT_RDMA_BACKEND", "verbs") != "verbs":
+                raise
         except Exception as e:
             logger.warning(
                 f"ECCheck: Failed to initialize C++ native module: {e}, "
                 "ECCheck functionality will not work"
             )
             self._eccheck_native = None
+            if os.environ.get("CKPT_RDMA_BACKEND", "verbs") != "verbs":
+                raise
 
     def _init_eccheck_buffers(self):
         """Initialize ECCheck buffers during C++ module initialization.

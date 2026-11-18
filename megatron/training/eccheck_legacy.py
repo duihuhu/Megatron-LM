@@ -37,6 +37,7 @@ from megatron.core.dist_checkpointing.strategies.state_dict_decomposer import (
 )
 
 logger = getLogger(__name__)
+_CODING_LAYOUT = "rs2-parity-v3"
 
 
 def _eccheck_hw2_recv_ring_depth() -> int:
@@ -693,6 +694,7 @@ def _save_eccheck_pt_files(
     extra = _pickle.dumps(
         {
             "version": 1,
+            "coding_layout": _CODING_LAYOUT,
             "format": _FORMAT,
             "rank": rank,
             "actual_tensor_size": blocks["actual_size"],
@@ -789,6 +791,8 @@ def save_eccheck_legacy_checkpoint(
     manager.init_eccheck_if_enabled()
     if manager._eccheck_native is None:
         raise RuntimeError("ECCheck native module is not available in legacy save path")
+    if getattr(manager._eccheck_native, "coding_layout", lambda: None)() != _CODING_LAYOUT:
+        raise RuntimeError("Rebuild eccheck_native for the rs2-parity-v3 coding layout")
 
     decomposed, save_copy_s, save_flatten_s, decompose_s = decompose_state_dict_for_save(state_dict)
     total_tensor_size = decomposed.total_tensor_size_bytes
@@ -937,6 +941,12 @@ def _load_eccheck_main_payload_local(
                     local_payload["tensor_buffer"] = None
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
+    if local_payload is not None and local_payload.get("coding_layout") != _CODING_LAYOUT:
+        local_error = (
+            "Incompatible ECCheck coding layout; regenerate the checkpoint with "
+            f"{_CODING_LAYOUT}. Older parity was generated with invalid coding tables."
+        )
+        local_payload = None
     return local_payload, local_error
 
 
@@ -1247,32 +1257,25 @@ def _run_eccheck_legacy_recovery(
     poll_and_release = buffers.get("poll_and_release_buffers")
     active_event = buffers.get("buffer_poller_active_event")
 
+    def _get_free(pool, name):
+        deadline = monotonic() + 120.0
+        while True:
+            if poll_and_release is not None:
+                poll_and_release()
+            try:
+                return pool.get(timeout=0.05)
+            except queue.Empty:
+                if monotonic() >= deadline:
+                    raise RuntimeError(f"ECCheck HW1 timed out waiting for {name} buffer")
+
     def _get_free_data():
-        if poll_and_release is not None:
-            poll_and_release()
-        try:
-            return free_data_queue.get(timeout=5.0)
-        except queue.Empty:
-            logger.error("ECCheck legacy: timeout waiting for free data buffer")
-            return free_data_queue.get()
+        return _get_free(free_data_queue, "data")
 
     def _get_free_encoding():
-        if poll_and_release is not None:
-            poll_and_release()
-        try:
-            return free_encoding_queue.get(timeout=5.0)
-        except queue.Empty:
-            logger.error("ECCheck legacy: timeout waiting for free encoding buffer")
-            return free_encoding_queue.get()
+        return _get_free(free_encoding_queue, "encoding")
 
     def _get_free_parity():
-        if poll_and_release is not None:
-            poll_and_release()
-        try:
-            return free_parity_queue.get(timeout=5.0)
-        except queue.Empty:
-            logger.error("ECCheck legacy: timeout waiting for free parity buffer")
-            return free_parity_queue.get()
+        return _get_free(free_parity_queue, "parity")
 
     # HW1 uses an isolated single-physical receive cache. Save may retain its
     # independent two-buffer cache in an in-process manager.
@@ -1378,7 +1381,8 @@ def _run_eccheck_legacy_recovery(
                 step2_size = take
             elif rank_in_group in (1, 2):
                 step2_send_addr = 0
-                step2_recv_data_addr = cur_buffer_addr
+                # Retain rig2's p2 redundancy while decoding d2 separately.
+                step2_recv_data_addr = own_base + processed if rank_in_group == 2 else cur_buffer_addr
                 step2_size = take
             else:
                 step2_send_addr = 0
@@ -1408,6 +1412,13 @@ def _run_eccheck_legacy_recovery(
                 parity_is_pooled=parity_is_pooled,
                 p2p_partner_write_addr=p2p_partner_write,
             )
+
+            # Rebuild the failed rig's partner copy on its dedicated channel.
+            # The survivor's own buffer is immutable, not pooled parity scratch.
+            if rank_in_group == 3:
+                native.submit_load_step6_p2p_send(own_base + processed, take, False)
+            elif rank_in_group == 2:
+                native.submit_load_step6_p2p_recv(p2p_partner_write, take)
 
             processed += take
 
@@ -1563,10 +1574,10 @@ def _run_eccheck_two_failures_recovery(
         input_buf = source_blocks.get("d0")
         phase1_buf = source_blocks.get("d1")
     elif rank_in_group == 3:
-        input_buf = source_blocks.get("p3")
+        input_buf = source_blocks.get("d3")
         phase1_buf = source_blocks.get("p2")
     elif rank_in_group == 1:
-        input_buf = partner_buf
+        input_buf = own_buf
         phase1_buf = None
     else:
         input_buf = own_buf
@@ -1599,10 +1610,10 @@ def _run_eccheck_two_failures_recovery(
             f"ECCheck two-failures: rig0 sent d1 to rig1 " f"({send_size / (1024**3):.2f} GB)"
         )
     elif rank_in_group == 1:
-        recv_size = min(_rank_data_transfer_bytes(registry, rank, world_size), partner_buf.numel())
-        native.simple_p2p_recv(int(partner_buf.data_ptr()), recv_size)
-        if recv_size < partner_buf.numel():
-            partner_buf[recv_size:].zero_()
+        recv_size = min(_rank_data_transfer_bytes(registry, rank, world_size), own_buf.numel())
+        native.simple_p2p_recv(int(own_buf.data_ptr()), recv_size)
+        if recv_size < own_buf.numel():
+            own_buf[recv_size:].zero_()
         logger.debug(
             f"ECCheck two-failures: rig1 received d1 from rig0 " f"({recv_size / (1024**3):.2f} GB)"
         )
@@ -2120,6 +2131,8 @@ def load_eccheck_legacy_checkpoint(checkpoint_name: str) -> Dict[str, Any]:
     manager.init_eccheck_if_enabled()
     if manager._eccheck_native is None:
         raise RuntimeError("ECCheck native module is not available in legacy load path")
+    if getattr(manager._eccheck_native, "coding_layout", lambda: None)() != _CODING_LAYOUT:
+        raise RuntimeError("Rebuild eccheck_native for the rs2-parity-v3 coding layout")
     alloc_touch_register_s += time.perf_counter() - alloc_start
 
     bootstrap_key = None
@@ -2236,15 +2249,17 @@ def load_eccheck_legacy_checkpoint(checkpoint_name: str) -> Dict[str, Any]:
                     fallback_pin_memory=torch.cuda.is_available(),
                     touch_pages=True,
                 )
-                source_blocks = {"p3": source_tensors[0], "p2": source_tensors[1]}
+                source_blocks = {"d3": source_tensors[0], "p2": source_tensors[1]}
                 if manager.use_rdma and inprocess_cache:
                     for source in source_blocks.values():
                         manager.register_buffer(source)
             if rank_in_group == 1:
-                recovered_buffer = blocks["partner_buffer"]
+                recovered_buffer = blocks["own_buffer"]
                 total_size = pipeline_capacity_bytes
             elif rank_in_group == 2:
-                recovered_buffer = blocks["own_buffer"]
+                recovered_buffer = allocate_hugepage_tensor(
+                    pipeline_capacity_bytes, fallback_pin_memory=torch.cuda.is_available(), touch_pages=True
+                )
                 total_size = pipeline_capacity_bytes
         elif sw_failure:
             if rank_in_group == 0:
@@ -2258,7 +2273,9 @@ def load_eccheck_legacy_checkpoint(checkpoint_name: str) -> Dict[str, Any]:
         elif rank_in_group == 2:
             blocks = _allocate_eccheck_blocks_legacy(manager, rank_metadata)
             recovered_capacity = _max_tensor_bytes_from_registry(registry, world_size)
-            recovered_buffer = blocks["own_buffer"]
+            recovered_buffer = allocate_hugepage_tensor(
+                recovered_capacity, fallback_pin_memory=torch.cuda.is_available(), touch_pages=True
+            )
             total_size = recovered_capacity
         else:
             blocks = _allocate_eccheck_blocks_legacy(manager, rank_metadata)
@@ -2301,7 +2318,7 @@ def load_eccheck_legacy_checkpoint(checkpoint_name: str) -> Dict[str, Any]:
                 )
             elif two_failures and rank_in_group == 3:
                 _copy_block_file_into_tensor(
-                    checkpoint_dir, rank, "own_buffer", source_blocks["p3"]
+                    checkpoint_dir, rank, "own_buffer", source_blocks["d3"]
                 )
                 _copy_block_file_into_tensor(
                     checkpoint_dir, rank, "partner_buffer", source_blocks["p2"]

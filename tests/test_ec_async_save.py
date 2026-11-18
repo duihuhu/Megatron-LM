@@ -33,6 +33,18 @@ def native_path(scheme):
 
 
 class TestECAsyncSave(unittest.TestCase):
+    def test_fabric_buffers_use_ordinary_pages(self):
+        allocator = load_source("fabric_allocator_test", "megatron/core/dist_checkpointing/strategies/hugepage_alloc.py")
+        with patch.dict(os.environ, {"CKPT_RDMA_BACKEND": "libfabric"}), patch.object(
+                allocator, "_try_allocate_hugetlb", side_effect=AssertionError("Explicit huge pages used")):
+            buffer = allocator.allocate_hugepage_tensor(257, fallback_pin_memory=False)
+            self.assertEqual(buffer.numel(), 257)
+            self.assertEqual(buffer.device.type, "cpu")
+        with patch.dict(os.environ, {"CKPT_RDMA_BACKEND": "verbs"}), patch.object(
+                allocator, "_try_allocate_hugetlb", return_value=buffer) as allocate:
+            self.assertIs(allocator.allocate_hugepage_tensor(257), buffer)
+            allocate.assert_called_once()
+
     def test_validation_and_shared_routing(self):
         for flag, scheme in (("use_basic_ec", "BasicEC"), ("use_eccheck", "ECCheck")):
             args = types.SimpleNamespace(async_save=True, ckpt_format="torch", **{flag: True})
@@ -74,7 +86,11 @@ class TestECAsyncSave(unittest.TestCase):
     def test_eccheck_three_generations_and_remote_write_failure(self):
         self.run_native_case("eccheck")
 
-    def run_native_case(self, scheme):
+    @unittest.skipUnless(native_path("eccheck"), "Rebuild eccheck_native on Linux")
+    def test_eccheck_sw_transfer_preserves_save_buffer_registrations(self):
+        self.run_native_case("eccheck", exercise_sw=True)
+
+    def run_native_case(self, scheme, exercise_sw=False):
         with tempfile.TemporaryDirectory() as directory:
             # Reserve all transport ports until every worker is ready to start.
             listeners = []
@@ -88,7 +104,7 @@ class TestECAsyncSave(unittest.TestCase):
                 for listener in listeners:
                     listener.close()
             ctx = multiprocessing.get_context("spawn")
-            workers = [ctx.Process(target=ec_worker, args=(scheme, rank, ports, directory))
+            workers = [ctx.Process(target=ec_worker, args=(scheme, rank, ports, directory, exercise_sw))
                        for rank in range(4)]
             try:
                 for worker in workers:
@@ -110,7 +126,7 @@ class TestECAsyncSave(unittest.TestCase):
                         worker.join(5)
 
 
-def ec_worker(scheme, rank, ports, directory):
+def ec_worker(scheme, rank, ports, directory, exercise_sw=False):
     torch.set_num_threads(1)
     os.environ["LOCAL_WORLD_SIZE"] = "1"
     for name, relative in (
@@ -149,7 +165,10 @@ def ec_worker(scheme, rank, ports, directory):
     setattr(manager, f"{scheme}_buffer_size", 256)
     setattr(manager, f"{scheme}_data_buffers_count", 4)
     setattr(manager, f"{scheme}_pin_memory", False)
-    # Use the real manager's buffer pools, with foreground TCP setup below.
+    # CKPT_TEST_RDMA=1 runs the same full save/load assertions over libfabric.
+    use_rdma = os.environ.get("CKPT_TEST_RDMA") == "1"
+    manager.use_rdma = use_rdma
+    # Use the real manager's buffer pools, with foreground transport setup below.
     setattr(manager_type, f"init_{scheme}_if_enabled", lambda self: None)
     native_name = f"{scheme}_native"
     spec = importlib.util.spec_from_file_location(native_name, native_path(scheme))
@@ -170,7 +189,8 @@ def ec_worker(scheme, rank, ports, directory):
                 ["127.0.0.1"] * 3,
                 [ports[1 + peer * 3 + channel] for channel, peer in enumerate(partners["send_partners"])],
                 ["127.0.0.1"] * 3, ports[1 + rank * 3:1 + (rank + 1) * 3],
-                [0] * 3, [0] * 3, 2, False, rank,
+                [ports[13 + peer * 3 + channel] for channel, peer in enumerate(partners["send_partners"])],
+                ports[13 + rank * 3:13 + (rank + 1) * 3], 2, use_rdma, rank,
             )
         else:
             manager.eccheck_encoding_buffers_count = 8
@@ -183,11 +203,13 @@ def ec_worker(scheme, rank, ports, directory):
                 "127.0.0.1", ports[2 + rank * 3],
                 "127.0.0.1" if rank == 3 else "", ports[3 + 2 * 3] if rank == 3 else 0,
                 "127.0.0.1" if rank == 2 else "", ports[3 + rank * 3] if rank == 2 else 0,
-                False, rank, partner,
+                use_rdma, rank, partner,
             )
         assert native.async_save_gil_safe()
         setattr(manager, f"_{scheme}_native", native)
         getattr(manager, f"_init_{scheme}_buffers")()
+        if exercise_sw:
+            exercise_eccheck_sw_transfers(native, manager, rank)
         # Poll on demand instead of a second Python poller thread in this test.
         legacy = load_source(f"megatron.training.{scheme}_legacy", f"megatron/training/{scheme}_legacy.py")
         legacy.torch = TorchCPUProxy()
@@ -317,6 +339,34 @@ def ec_worker(scheme, rank, ports, directory):
             # Explicit cleanup above runs before Python tears down import hooks.
             manager_type.__del__ = lambda self: None
         torch.distributed.destroy_process_group()
+
+
+def exercise_eccheck_sw_transfers(native, manager, rank):
+    """Use the SW P2P API, then let the normal saves reuse these registered pools."""
+    registered = manager.eccheck_data_buffers[0]
+    temporary = torch.zeros(4096, dtype=torch.uint8)
+    cases = (
+        (registered, 64, 128),  # A view inside a larger registered pool buffer.
+        (registered, 0, 128),   # Exact registered base with a smaller transfer.
+        (registered, 0, 256),   # Reuse the complete original registration.
+        (temporary, 0, 4096),   # Not pre-registered: registration is temporary.
+        (temporary, 0, 4096),   # Reuse after temporary registration cleanup.
+        (registered, 0, 0),
+    )
+    for index, (buffer, offset, size) in enumerate(cases):
+        buffer.zero_()
+        value = 37 + index
+        if rank == 0:
+            buffer[offset:offset + size].fill_(value)
+        torch.distributed.barrier()
+        if rank == 0:
+            native.simple_p2p_send(buffer.data_ptr() + offset, size)
+        elif rank == 1:
+            native.simple_p2p_recv(buffer.data_ptr() + offset, size)
+            assert torch.all(buffer[offset:offset + size] == value).item()
+            assert torch.all(buffer[:offset] == 0).item()
+            assert torch.all(buffer[offset + size:] == 0).item()
+        torch.distributed.barrier()
 
 
 if __name__ == "__main__":

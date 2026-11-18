@@ -221,7 +221,10 @@ for path in nccl_header_paths:
         print(f"Found NCCL headers at: {path}")
         break
 
+nccl_available = nccl_available and bool(nccl_include_dirs)
 if not nccl_available:
+    nccl_libs = []
+    nccl_lib_dirs = []
     print("Warning: NCCL not found, building without NCCL support")
 
 # Check for RDMA libraries (optional, for InfiniBand support)
@@ -355,6 +358,7 @@ ext_modules = [
     Pybind11Extension(
         "eccheck_native",
         sources=["eccheck_native.cpp"],
+        depends=["eccheck_code.h", "checkpoint_cpu_profiler.h"],
         include_dirs=[
             *torch_include,
             pybind11_include,
@@ -364,8 +368,9 @@ ext_modules = [
         ],
         libraries=nccl_libs + cuda_libs + rdma_libs + boost_libs,
         library_dirs=nccl_lib_dirs + cuda_lib_dirs + rdma_lib_dirs + boost_lib_dirs,
-        define_macros=[
-            ("NCCL_AVAILABLE", "1") if nccl_available else ("NCCL_AVAILABLE", "0"),
+        # eccheck_native.cpp uses #ifdef NCCL_AVAILABLE, so defining it to 0
+        # would still include nccl.h on machines without NCCL development files.
+        define_macros=([("NCCL_AVAILABLE", "1")] if nccl_available else []) + [
             ("RDMA_AVAILABLE", "1") if rdma_available else ("RDMA_AVAILABLE", "0"),
         ],
         cxx_std=17,
@@ -380,6 +385,10 @@ ext_modules = [
         ],
     ),
 ]
+
+from fabric_build import configure as configure_fabric
+for extension in ext_modules:
+    configure_fabric(extension)
 
 setup(
     name="eccheck_native",

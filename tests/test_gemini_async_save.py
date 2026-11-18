@@ -37,6 +37,18 @@ core = load_source("legacy_async_save_test_core", "megatron/training/legacy_asyn
 
 
 class TestGeminiAsyncSave(unittest.TestCase):
+    def test_communication_priority_requires_a_supported_async_scheme(self):
+        for scheme in ('use_gemini_replicas', 'use_concord'):
+            args = types.SimpleNamespace(async_save=True, async_save_communication_priority=True,
+                                         use_gemini_replicas_optimized=True, **{scheme: True})
+            core.validate_legacy_async_save(args)
+            args.async_save = False
+            with self.assertRaisesRegex(ValueError, 'requires Gemini/Concord'):
+                core.validate_legacy_async_save(args)
+        with self.assertRaisesRegex(ValueError, 'requires Gemini/Concord'):
+            core.validate_legacy_async_save(types.SimpleNamespace(
+                async_save=True, async_save_communication_priority=True, use_basic_ec=True))
+
     def test_capture_keeps_large_tensors_shared_and_freezes_mutable_state(self):
         model = torch.nn.Linear(3, 2)
         model.register_buffer("running", torch.tensor([4.0]))
@@ -243,7 +255,7 @@ def distributed_worker(rank, port, directory):
         sys.modules[name] = package
 
     args = types.SimpleNamespace(
-        async_save=True, use_gemini_replicas=True,
+        async_save=True, use_gemini_replicas=True, async_save_communication_priority=True,
         use_gemini_replicas_optimized=True, ckpt_format="torch", fp8=None,
         gemini_replicas_debug=False, distributed_timeout_minutes=1,
         consumed_train_samples=0,
@@ -258,6 +270,9 @@ def distributed_worker(rank, port, directory):
     manager = async_core.get_gemini_async_save_manager()
 
     class NativeTransport:
+        def set_async_save_sends(self, enabled):
+            self.async_sends = enabled
+
         @staticmethod
         def async_save_gil_safe():
             return True

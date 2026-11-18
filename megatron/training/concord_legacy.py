@@ -4117,7 +4117,7 @@ def prepare_concord_async_save(state_dict, checkpoint_name, write_to_disk=True, 
     native = manager.get_native()
     if native is None:
         raise RuntimeError("Concord native module is unavailable for async save")
-    if not getattr(native, "async_save_gil_safe", lambda: False)():
+    if not getattr(native, "async_save_gil_safe", lambda: False)() or not hasattr(native, "set_async_save_sends"):
         raise RuntimeError(
             "Concord --async-save requires the updated native GIL bindings. "
             "Run python3 setup_simple_concord.py build_ext --inplace in "
@@ -4134,13 +4134,17 @@ def prepare_concord_async_save(state_dict, checkpoint_name, write_to_disk=True, 
     save_stream = torch.cuda.Stream(device=device)
 
     def run_save():
-        with torch.cuda.device(device), torch.cuda.stream(save_stream):
-            save_stream.wait_event(source_ready)
-            save_concord_legacy_checkpoint(
-                captured, checkpoint_name, write_to_disk=write_to_disk,
-                process_group=process_group, complete_save=True,
-            )
-            save_stream.synchronize()
+        native.set_async_save_sends(bool(getattr(args, 'async_save_communication_priority', False)))
+        try:
+            with torch.cuda.device(device), torch.cuda.stream(save_stream):
+                save_stream.wait_event(source_ready)
+                save_concord_legacy_checkpoint(
+                    captured, checkpoint_name, write_to_disk=write_to_disk,
+                    process_group=process_group, complete_save=True,
+                )
+                save_stream.synchronize()
+        finally:
+            native.set_async_save_sends(False)
 
     return LegacyAsyncSaveRequest(run_save, iteration=state_dict.get("iteration"), scheme="Concord")
 

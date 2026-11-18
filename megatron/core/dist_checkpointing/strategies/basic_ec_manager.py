@@ -1056,6 +1056,8 @@ class BasicECManager:
 
             # Check RDMA flag
             self.use_rdma = getattr(args, 'use_rdma', False)
+            from .fabric_config import validate_transport
+            validate_transport(self.use_rdma, scheme="basic_ec")
             logger.debug(f"BasicEC: RDMA support {'enabled' if self.use_rdma else 'disabled'}")
 
             # Check if distributed environment is initialized
@@ -1076,6 +1078,8 @@ class BasicECManager:
         except Exception as e:
             logger.warning(f"BasicEC: Failed to initialize during manager initialization: {e}")
             self._basic_ec_native = None
+            if os.environ.get("CKPT_RDMA_BACKEND", "verbs") != "verbs":
+                raise
 
     def _init_basic_ec_native(self):
         """Initialize BasicEC C++ native module."""
@@ -1236,12 +1240,16 @@ class BasicECManager:
                 "BasicEC functionality will not work"
             )
             self._basic_ec_native = None
+            if os.environ.get("CKPT_RDMA_BACKEND", "verbs") != "verbs":
+                raise
         except Exception as e:
             logger.warning(
                 f"BasicEC: Failed to initialize C++ native module: {e}; "
                 "BasicEC functionality will not work"
             )
             self._basic_ec_native = None
+            if os.environ.get("CKPT_RDMA_BACKEND", "verbs") != "verbs":
+                raise
 
     def _init_basic_ec_buffers(self):
         """Initialize BasicEC buffers during C++ module initialization.

@@ -152,6 +152,7 @@ def concord_worker(rank, port, directory):
         sys.modules[name] = package
     args = types.SimpleNamespace(
         async_save=True, use_concord=True, ckpt_format="torch", fp8=None,
+        async_save_communication_priority=True,
         concord_async_parity=False, concord_gdr=False, concord_debug=False,
         concord_layer_exchange_encode=False, distributed_timeout_minutes=1,
         consumed_train_samples=0,
@@ -180,6 +181,9 @@ def concord_worker(rank, port, directory):
 
     class Native:
         fail_p2 = False
+
+        def set_async_save_sends(self, enabled):
+            self.async_sends = enabled
 
         def __init__(self):
             self.owners = []

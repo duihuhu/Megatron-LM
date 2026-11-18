@@ -305,6 +305,8 @@ class ConcordManager:
         self.use_concord = bool(getattr(args, "use_concord", False))
         if not self.use_concord:
             return
+        from .fabric_config import validate_transport
+        validate_transport(True, gdr=True, scheme="Concord training")
         if (
             self._concord_native is not None
             and self.stripe_plans

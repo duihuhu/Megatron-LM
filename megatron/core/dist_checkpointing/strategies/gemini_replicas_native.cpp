@@ -16,6 +16,8 @@
  */
 
 #include <pybind11/pybind11.h>
+#include "fabric_transport.h"
+#include "checkpoint_send_gate.h"
 #include <pybind11/stl.h>
 #include <boost/asio.hpp>
 #include <iostream>
@@ -103,6 +105,8 @@ void asio_tcp_connect_with_retry(
 
 // Forward declaration for interface
 class IGeminiReplicasConnectionManager {
+protected:
+    CheckpointSendGate send_gate_;
 public:
     using ChunkDoneCb = std::function<void(size_t, size_t, size_t)>;
 
@@ -125,6 +129,15 @@ public:
     virtual void set_chunk_done_callback(ChunkDoneCb) {}
     virtual size_t send_channel_count() const { return 1; }
     virtual void set_debug(bool) {}
+    void set_async_save_sends(bool enabled) { send_gate_.set_async_save(enabled); }
+    void inc_pause_async_p2p() { send_gate_.inc_pause(); }
+    void dec_pause_async_p2p() { send_gate_.dec_pause(); }
+    std::map<std::string, double> get_send_pause_stats() const {
+        return {{"pause_count", send_gate_.pause_count()},
+                {"waiters", send_gate_.waiters()},
+                {"wait_s", send_gate_.wait_us() / 1e6},
+                {"chunks", static_cast<double>(send_gate_.chunks())}};
+    }
     
     // Receive from a specific source rank (for RDMA to avoid unnecessary memcpy)
     virtual std::pair<int, size_t> receive_data_from_source(int source_rank, uint8_t* buffer, size_t buffer_size) {
@@ -284,8 +297,7 @@ public:
                         boost::asio::buffer(&size_network, sizeof(size_network)));
                     
                     // Send data
-                    boost::asio::write(*send_sockets_[i], 
-                        boost::asio::buffer(data, size));
+                    write_payload(*send_sockets_[i], data, size);
                     
                     if (debug_)
                         std::cout << "[Rank " << rank_ << "] Sent " << size 
@@ -335,12 +347,19 @@ public:
         uint64_t sz = static_cast<uint64_t>(size);
         boost::asio::write(*send_sockets_[target_idx],
             boost::asio::buffer(&sz, sizeof(sz)));
-        boost::asio::write(*send_sockets_[target_idx],
-            boost::asio::buffer(data, size));
+        write_payload(*send_sockets_[target_idx], data, size);
         if (debug_)
             std::cout << "[Rank " << rank_ << "] Sent " << size
                       << " bytes to target rank " << target_ranks_[target_idx]
                       << " (directed P2P)" << std::endl;
+    }
+
+    void write_payload(boost::asio::ip::tcp::socket& socket, const uint8_t* data, size_t size) {
+        const size_t chunk = send_gate_.async_save() ? 64ULL * 1024 * 1024 : std::max(size, size_t(1));
+        for (size_t offset = 0; offset < size; offset += std::min(chunk, size - offset)) {
+            send_gate_.wait(true);
+            boost::asio::write(socket, boost::asio::buffer(data + offset, std::min(chunk, size - offset)));
+        }
     }
 
     std::vector<int> get_recv_source_ranks() const override {
@@ -649,6 +668,9 @@ private:
  */
 class GeminiReplicasRdmaConnectionManager : public IGeminiReplicasConnectionManager {
 private:
+    std::shared_ptr<ckpt_fabric::Context> fabric_context_;
+    std::map<int, std::unique_ptr<ckpt_fabric::Channel>> fabric_channels_;
+    std::mutex fabric_channels_mutex_;
     // RDMA resources
     ibv_context* context_;
     ibv_pd* pd_;
@@ -933,9 +955,11 @@ public:
             return;
         }
         
-        ibv_mr* mr = ibv_reg_mr(pd_, reinterpret_cast<void*>(addr), size,
-                                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-        if (!mr) {
+        ibv_mr* mr = nullptr;
+        if (fabric_context_) fabric_context_->register_buffer(addr, size);
+        else mr = ibv_reg_mr(pd_, reinterpret_cast<void*>(addr), size,
+                            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
+        if (!fabric_context_ && !mr) {
             throw std::runtime_error("Failed to register buffer for RDMA");
         }
         
@@ -953,7 +977,8 @@ public:
             return;
         }
         
-        ibv_dereg_mr(it->second.mr);
+        if (fabric_context_) fabric_context_->unregister_buffer(addr);
+        else ibv_dereg_mr(it->second.mr);
         registered_buffers_.erase(it);
         if (debug_)
             std::cout << "[Rank " << rank_ << "] Unregistered buffer at 0x" << std::hex << addr << std::dec << std::endl;
@@ -985,7 +1010,20 @@ private:
 
     void send_data_chunked(
         const uint8_t* data, size_t total_size, ibv_mr* mr, ibv_qp* qp,
-        size_t global_base_offset = 0) {
+        size_t global_base_offset = 0, int control_sock = -1) {
+        if (fabric_context_) {
+            auto& channel = *fabric_channels_.at(control_sock);
+            const auto config = std::atomic_load(&send_batch_config_);
+            for (size_t offset = 0; offset < total_size;) {
+                size_t count = std::min(total_size - offset, CHUNK_SIZE);
+                send_gate_.wait(true);
+                channel.send(data + offset, count);
+                if (config) config->on_chunk_done(
+                    (global_base_offset + offset) / CHUNK_SIZE, global_base_offset + offset, count);
+                offset += count;
+            }
+            return;
+        }
         size_t chunk_count = (total_size + CHUNK_SIZE - 1) / CHUNK_SIZE;
         const auto batch_config = std::atomic_load(&send_batch_config_);
         const size_t batch_wr = batch_config ? batch_config->batch_wr : MAX_BATCH_WR;
@@ -1012,6 +1050,7 @@ private:
         // Post send work requests in batches. Rebuild each batch chain so a
         // runtime batch size cannot inherit a stale link from another batch.
         for (size_t batch_start = 0; batch_start < chunk_count; batch_start += batch_wr) {
+            send_gate_.wait(true);
             const size_t batch_end = std::min(batch_start + batch_wr, chunk_count);
             for (size_t i = batch_start; i < batch_end; ++i) {
                 wrs[i].next = (i + 1 < batch_end) ? &wrs[i + 1] : nullptr;
@@ -1108,6 +1147,25 @@ private:
 
     void receive_data_chunked_ready_ack(
         uint8_t* buffer, size_t total_size, ibv_mr* mr, ibv_qp* qp, int control_sock) {
+        if (fabric_context_) {
+            auto& channel = *fabric_channels_.at(control_sock);
+            bool ready = false;
+            for (size_t offset = 0; offset < total_size;) {
+                const size_t batch_end = std::min(total_size, offset + MAX_BATCH_WR * CHUNK_SIZE);
+                size_t count = 0;
+                for (size_t position = offset; position < batch_end;) {
+                    size_t bytes = std::min(batch_end - position, CHUNK_SIZE);
+                    channel.post_recv(buffer + position, bytes);
+                    position += bytes;
+                    ++count;
+                }
+                if (!ready) { send_ready_ack(control_sock); ready = true; }
+                for (size_t i = 0; i < count; ++i) channel.wait_recv();
+                offset = batch_end;
+            }
+            if (!ready) send_ready_ack(control_sock);
+            return;
+        }
         size_t chunk_count = post_receive_chunked(buffer, total_size, mr, qp);
         send_ready_ack(control_sock);
         poll_completion(recv_cq_, chunk_count);
@@ -1148,7 +1206,7 @@ public:
         }
 
         ibv_mr* mr = find_registered_mr(reinterpret_cast<uintptr_t>(data), size);
-        if (mr == nullptr) {
+        if (mr == nullptr && !fabric_context_) {
             throw std::runtime_error(
                 "RDMA broadcast: send buffer is not registered (addr=0x"
                 + std::to_string(reinterpret_cast<uintptr_t>(data))
@@ -1175,7 +1233,7 @@ public:
                             int target_rank = target_ranks_[peer_idx];
                             send_size_and_wait_ack(send_idx, part_size, target_rank);
                             send_data_chunked(
-                                send_data + offset, part_size, mr, send_qps_[send_idx], offset);
+                                send_data + offset, part_size, mr, send_qps_[send_idx], offset, control_socks_send_[send_idx]);
                         } catch (...) {
                             send_exceptions[send_idx] = std::current_exception();
                         }
@@ -1216,7 +1274,7 @@ public:
         }
 
         ibv_mr* mr = find_registered_mr(reinterpret_cast<uintptr_t>(data), size);
-        if (mr == nullptr) {
+        if (mr == nullptr && !fabric_context_) {
             if (require_registered_mr_)
                 throw std::runtime_error("GDR mode: buffer at 0x"
                     + std::to_string(reinterpret_cast<uintptr_t>(data))
@@ -1244,7 +1302,7 @@ public:
                         send_size_and_wait_ack(send_idx, part_size, target_rank);
                         send_data_chunked(
                             send_data + offset, part_size, mr,
-                            send_qps_[send_idx], offset);
+                            send_qps_[send_idx], offset, control_socks_send_[send_idx]);
                     } catch (...) {
                         send_exceptions[static_cast<size_t>(ch)] =
                             std::current_exception();
@@ -1338,7 +1396,7 @@ public:
         // Find or use temp buffer for MR
         ibv_mr* mr = find_registered_mr(reinterpret_cast<uintptr_t>(buffer), recv_size);
 
-        if (mr == nullptr) {
+        if (mr == nullptr && !fabric_context_) {
             if (require_registered_mr_)
                 throw std::runtime_error("GDR mode: recv buffer at 0x"
                     + std::to_string(reinterpret_cast<uintptr_t>(buffer))
@@ -1435,7 +1493,7 @@ private:
         
         // Find or use temp buffer for MR
         ibv_mr* mr = find_registered_mr(reinterpret_cast<uintptr_t>(buffer), recv_size);
-        bool use_temp = (mr == nullptr);
+        bool use_temp = (mr == nullptr && !fabric_context_);
         
         if (use_temp) {
             if (recv_size > temp_recv_buffer_.size()) {
@@ -1465,6 +1523,11 @@ public:
 
 private:
     void init_rdma_resources() {
+        if (ckpt_fabric::selected()) {
+            fabric_context_ = ckpt_fabric::Context::get();
+            send_qps_.resize(send_target_ranks_.size(), nullptr);
+            return;
+        }
         // Get RDMA device
         int num_devices;
         ibv_device** device_list = ibv_get_device_list(&num_devices);
@@ -1599,65 +1662,72 @@ private:
             // First, create a new QP for this incoming connection
             if (debug_)
                 std::cout << "[Rank " << rank_ << "] Creating recv QP..." << std::endl;
-            ibv_qp_init_attr qp_init_attr{};
-            qp_init_attr.send_cq = send_cq_;
-            qp_init_attr.recv_cq = recv_cq_;
-            qp_init_attr.qp_type = IBV_QPT_RC;
-            qp_init_attr.cap.max_send_wr = MAX_WR;
-            qp_init_attr.cap.max_recv_wr = MAX_WR;
-            qp_init_attr.cap.max_send_sge = MAX_SGE;
-            qp_init_attr.cap.max_recv_sge = MAX_SGE;
-
             ibv_qp* qp = nullptr;
-            {
-                // Serialize verbs QP creation across concurrent accept threads.
-                std::lock_guard<std::mutex> vlock(qp_setup_mutex_);
-                qp = ibv_create_qp(pd_, &qp_init_attr);
-            }
-            if (!qp) {
-                throw std::runtime_error("Failed to create recv QP: " + std::string(strerror(errno)));
-            }
+            if (fabric_context_) {
+                auto channel = std::make_unique<ckpt_fabric::Channel>(fabric_context_);
+                channel->connect(client_sock);
+                std::lock_guard<std::mutex> lock(fabric_channels_mutex_);
+                fabric_channels_[client_sock] = std::move(channel);
+            } else {
+                ibv_qp_init_attr qp_init_attr{};
+                qp_init_attr.send_cq = send_cq_;
+                qp_init_attr.recv_cq = recv_cq_;
+                qp_init_attr.qp_type = IBV_QPT_RC;
+                qp_init_attr.cap.max_send_wr = MAX_WR;
+                qp_init_attr.cap.max_recv_wr = MAX_WR;
+                qp_init_attr.cap.max_send_sge = MAX_SGE;
+                qp_init_attr.cap.max_recv_sge = MAX_SGE;
 
-            // Acceptor receives QP info first (same as eccheck's exchange(false))
-            if (debug_)
-                std::cout << "[Rank " << rank_ << "] Exchanging QP info (recv-first)..." << std::endl;
-            RdmaConnInfo local_info = get_local_conn_info(qp);
-            RdmaConnInfo remote_info;
-            if (!exchange_conn_info(client_sock, local_info, remote_info, false)) {
-                ibv_destroy_qp(qp);
-                throw std::runtime_error("Failed to exchange connection info");
-            }
+                {
+                    // Serialize verbs QP creation across concurrent accept threads.
+                    std::lock_guard<std::mutex> vlock(qp_setup_mutex_);
+                    qp = ibv_create_qp(pd_, &qp_init_attr);
+                }
+                if (!qp) {
+                    throw std::runtime_error("Failed to create recv QP: " + std::string(strerror(errno)));
+                }
 
-            // Connect QP
-            if (debug_)
-                std::cout << "[Rank " << rank_ << "] Connecting recv QP..." << std::endl;
-            bool qp_ok = false;
-            {
-                std::lock_guard<std::mutex> vlock(qp_setup_mutex_);
-                qp_ok = connect_qp(qp, remote_info);
-            }
-            if (!qp_ok) {
-                ibv_destroy_qp(qp);
-                throw std::runtime_error("Failed to connect recv QP");
-            }
+                // Acceptor receives QP info first (same as eccheck's exchange(false))
+                if (debug_)
+                    std::cout << "[Rank " << rank_ << "] Exchanging QP info (recv-first)..." << std::endl;
+                RdmaConnInfo local_info = get_local_conn_info(qp);
+                RdmaConnInfo remote_info;
+                if (!exchange_conn_info(client_sock, local_info, remote_info, false)) {
+                    if (qp) ibv_destroy_qp(qp);
+                    throw std::runtime_error("Failed to exchange connection info");
+                }
 
+                // Connect QP
+                if (debug_)
+                    std::cout << "[Rank " << rank_ << "] Connecting recv QP..." << std::endl;
+                bool qp_ok = false;
+                {
+                    std::lock_guard<std::mutex> vlock(qp_setup_mutex_);
+                    qp_ok = connect_qp(qp, remote_info);
+                }
+                if (!qp_ok) {
+                    if (qp) ibv_destroy_qp(qp);
+                    throw std::runtime_error("Failed to connect recv QP");
+                }
+
+            }
             // Receive source rank and channel from sender.
             if (debug_)
                 std::cout << "[Rank " << rank_ << "] Receiving source rank/channel ID..." << std::endl;
             int32_t source_rank_net;
             int32_t channel_idx_net;
             if (recv(client_sock, &source_rank_net, sizeof(source_rank_net), MSG_WAITALL) != sizeof(source_rank_net)) {
-                ibv_destroy_qp(qp);
+                if (qp) ibv_destroy_qp(qp);
                 throw std::runtime_error("Failed to receive source rank: " + std::string(strerror(errno)));
             }
             if (recv(client_sock, &channel_idx_net, sizeof(channel_idx_net), MSG_WAITALL) != sizeof(channel_idx_net)) {
-                ibv_destroy_qp(qp);
+                if (qp) ibv_destroy_qp(qp);
                 throw std::runtime_error("Failed to receive channel index: " + std::string(strerror(errno)));
             }
             int source_rank = ntohl(source_rank_net);
             int channel_idx = ntohl(channel_idx_net);
             if (channel_idx != expected_channel_idx) {
-                ibv_destroy_qp(qp);
+                if (qp) ibv_destroy_qp(qp);
                 throw std::runtime_error("Accepted channel mismatch: expected "
                     + std::to_string(expected_channel_idx) + " got " + std::to_string(channel_idx));
             }
@@ -1726,28 +1796,35 @@ private:
             if (debug_)
                 std::cout << "[Rank " << rank_ << "] Exchanging QP info (send-first) with target "
                           << target_rank << " channel " << channel_idx << std::endl;
-            RdmaConnInfo local_info = get_local_conn_info(send_qps_[target_idx]);
-            RdmaConnInfo remote_info;
-            if (!exchange_conn_info(fd, local_info, remote_info, true)) {
-                throw std::runtime_error("Failed to exchange connection info with target "
-                    + std::to_string(target_rank) + " channel " + std::to_string(channel_idx));
-            }
+            if (fabric_context_) {
+                auto channel = std::make_unique<ckpt_fabric::Channel>(fabric_context_);
+                channel->connect(fd);
+                std::lock_guard<std::mutex> lock(fabric_channels_mutex_);
+                fabric_channels_[fd] = std::move(channel);
+            } else {
+                RdmaConnInfo local_info = get_local_conn_info(send_qps_[target_idx]);
+                RdmaConnInfo remote_info;
+                if (!exchange_conn_info(fd, local_info, remote_info, true)) {
+                    throw std::runtime_error("Failed to exchange connection info with target "
+                        + std::to_string(target_rank) + " channel " + std::to_string(channel_idx));
+                }
 
-            // Connect QP
-            if (debug_)
-                std::cout << "[Rank " << rank_ << "] Connecting QP to target "
-                          << target_rank << " channel " << channel_idx << std::endl;
-            bool send_qp_ok = false;
-            {
-                // Serialize verbs setup against the concurrent accept threads.
-                std::lock_guard<std::mutex> vlock(qp_setup_mutex_);
-                send_qp_ok = connect_qp(send_qps_[target_idx], remote_info);
-            }
-            if (!send_qp_ok) {
-                throw std::runtime_error("Failed to connect QP to target " + std::to_string(target_rank)
-                    + " channel " + std::to_string(channel_idx));
-            }
+                // Connect QP
+                if (debug_)
+                    std::cout << "[Rank " << rank_ << "] Connecting QP to target "
+                              << target_rank << " channel " << channel_idx << std::endl;
+                bool send_qp_ok = false;
+                {
+                    // Serialize verbs setup against the concurrent accept threads.
+                    std::lock_guard<std::mutex> vlock(qp_setup_mutex_);
+                    send_qp_ok = connect_qp(send_qps_[target_idx], remote_info);
+                }
+                if (!send_qp_ok) {
+                    throw std::runtime_error("Failed to connect QP to target " + std::to_string(target_rank)
+                        + " channel " + std::to_string(channel_idx));
+                }
 
+            }
             // Send my rank and channel to receiver.
             if (debug_)
                 std::cout << "[Rank " << rank_ << "] Sending rank/channel ID to target "
@@ -2047,11 +2124,12 @@ private:
 
             // 4. Tear down RDMA resources (safe now that no TCP exchanges
             //    reference them).
+            fabric_channels_.clear();
             // Unregister all buffers
             {
                 std::lock_guard<std::mutex> lock(buffer_mutex_);
                 for (auto& [addr, buf] : registered_buffers_) {
-                    ibv_dereg_mr(buf.mr);
+                    if (buf.mr) ibv_dereg_mr(buf.mr);
                 }
                 registered_buffers_.clear();
             }
@@ -2580,6 +2658,7 @@ public:
     }
 
     void stop_workers() {
+        if (connection_manager_) connection_manager_->set_async_save_sends(false);
         bool expected = false;
         if (!stop_workers_.compare_exchange_strong(expected, true))
             return;
@@ -2857,6 +2936,7 @@ public:
     // --------------- GDR / mirror worker ---------------
 
     static bool gdr_available() {
+        if (ckpt_fabric::selected()) return false;
         // Check /proc/modules for loadable peermem module
         std::ifstream f("/proc/modules");
         if (f) {
@@ -2875,6 +2955,7 @@ public:
     // Called after RDMA resources are initialized.  This catches peermem
     // that is built into the driver rather than loaded as a module.
     bool probe_gdr() {
+        if (ckpt_fabric::selected()) return false;
         if (!use_rdma_ || !initialized_) return false;
         void* gpu_ptr = nullptr;
         if (cudaMalloc(&gpu_ptr, 4096) != cudaSuccess) return false;
@@ -2888,6 +2969,13 @@ public:
             return true;
         }
         return false;
+    }
+
+    void set_async_save_sends(bool enabled) { if (connection_manager_) connection_manager_->set_async_save_sends(enabled); }
+    void inc_pause_async_p2p() { if (connection_manager_) connection_manager_->inc_pause_async_p2p(); }
+    void dec_pause_async_p2p() { if (connection_manager_) connection_manager_->dec_pause_async_p2p(); }
+    std::map<std::string, double> get_send_pause_stats() const {
+        return connection_manager_ ? connection_manager_->get_send_pause_stats() : std::map<std::string, double>{};
     }
 
     void set_require_registered_mr(bool required) {
@@ -3187,6 +3275,10 @@ PYBIND11_MODULE(gemini_replicas_native, m) {
              "Check if fully initialized")
         .def("get_exchange_stats", &GeminiReplicasNative::get_exchange_stats,
              "Return temporary per-exchange send/recv payload byte counters")
+        .def("set_async_save_sends", &GeminiReplicasNative::set_async_save_sends)
+        .def("inc_pause_async_p2p", &GeminiReplicasNative::inc_pause_async_p2p)
+        .def("dec_pause_async_p2p", &GeminiReplicasNative::dec_pause_async_p2p)
+        .def("get_send_pause_stats", &GeminiReplicasNative::get_send_pause_stats)
         .def("get_rank", &GeminiReplicasNative::get_rank,
              "Get current rank")
         .def("get_target_ranks", &GeminiReplicasNative::get_target_ranks,

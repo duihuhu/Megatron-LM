@@ -86,6 +86,10 @@ ext_modules = [
     ),
 ]
 
+from fabric_build import configure as configure_fabric
+for extension in ext_modules:
+    configure_fabric(extension)
+
 setup(
     name="concord_native",
     ext_modules=ext_modules,

@@ -459,6 +459,8 @@ class GeminiReplicasManager:
             self.group_size = getattr(args, 'gemini_replicas_group_size', None)
             self.use_rdma = getattr(args, 'use_rdma', False)
             self.gdr_requested = getattr(args, 'gemini_replicas_gdr', False)
+            from .fabric_config import validate_transport
+            validate_transport(self.use_rdma, gdr=self.gdr_requested, scheme="Gemini")
             self.gdr_available = False
             self.use_gdr = False
             if self.gdr_requested and not self.use_rdma:

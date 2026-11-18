@@ -1,5 +1,6 @@
 import ctypes
 import mmap
+import os
 import weakref
 from typing import Dict, List, Optional
 
@@ -19,11 +20,13 @@ _REGISTERED_HOST: Dict[int, int] = {}
 
 
 def _maybe_log_success(msg: str) -> None:
-    del msg
+    if os.environ.get("MEGATRON_HUGEPAGE_LOG", "0") == "1":
+        logger.info(msg)
 
 
 def _maybe_log_fail(msg: str) -> None:
-    del msg
+    if os.environ.get("MEGATRON_HUGEPAGE_LOG", "0") == "1":
+        logger.warning(msg)
 
 
 def _touch_tensor_pages(buffer: torch.Tensor, stride: int = _HUGEPAGE_SIZE) -> None:
@@ -181,7 +184,12 @@ def allocate_hugepage_tensor(
     # Prefer MAP_HUGETLB for multi-GB buffers. torch pin_memory on every rank at
     # once can exhaust the CUDA pinned pool and surface as invalid resource handle
     # at later NCCL collectives.
-    buffer = _try_allocate_hugetlb(size_bytes, aligned, touch_pages)
+    # EFA fork-safe registration cannot use explicitly allocated huge pages on
+    # legacy rdma-core/kernel combinations. Preserve pinning via the existing
+    # ordinary-page path for the host-memory fabric backend.
+    buffer = None
+    if os.environ.get("CKPT_RDMA_BACKEND", "verbs") != "libfabric":
+        buffer = _try_allocate_hugetlb(size_bytes, aligned, touch_pages)
     if buffer is not None:
         registered = False
         if fallback_pin_memory:

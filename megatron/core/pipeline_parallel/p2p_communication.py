@@ -16,6 +16,7 @@ from megatron.core.parallel_state import (
     get_pipeline_model_parallel_world_size,
 )
 from megatron.core.utils import nvtx_decorator
+from megatron.core.checkpoint_communication import pause_checkpoint_sends
 
 # Types
 Shape = Union[List[int], torch.Size]
@@ -457,7 +458,7 @@ def _communicate(
             "CONCORD async parity trace rank %d save_async_parity=%s recovery_async_parity=%s: pp_p2p_pause_begin",
             concord_trace_rank, concord_save_async_parity, concord_recovery_async_parity,
         )
-    concord_pause_acquired = _concord_inc_net_busy()
+    checkpoint_pause = pause_checkpoint_sends()
     concord_p2p_wait_elapsed = 0.0
     try:
         p2p_reqs = p2p_func(
@@ -483,13 +484,10 @@ def _communicate(
                     req.wait()
                 concord_p2p_wait_elapsed = time.time() - concord_p2p_wait_t0
                 reqs = None
-            elif len(reqs) > 0:
-                # Deferred-wait mode pauses only while issuing PP work, matching
-                # the existing save-side behavior.
-                pass
+            # Like Concord async parity, deferred mode protects submission only.
     finally:
-        if concord_pause_acquired:
-            _concord_dec_net_busy()
+        if checkpoint_pause is not None:
+            checkpoint_pause.release()
     if concord_async_debug:
         logger.info(
             "CONCORD async parity trace rank %d save_async_parity=%s recovery_async_parity=%s: pp_p2p_pause_end total=%.6fs call=%.6fs wait=%.6fs reqs=%d",

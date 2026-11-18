@@ -3,6 +3,9 @@
 #endif
 
 #include <pybind11/pybind11.h>
+#include "fabric_transport.h"
+#include "checkpoint_send_gate.h"
+#include "checkpoint_cpu_profiler.h"
 #include <pybind11/stl.h>
 
 #include <arpa/inet.h>
@@ -136,8 +139,8 @@ public:
     ConcordRdmaChannel(ibv_context* ctx, ibv_pd* pd,
                        int tcp_sock, int peer_rank,
                        std::map<uintptr_t, RdmaBuffer>* bufs,
-                       std::mutex* buf_mtx)
-        : ctx_(ctx), pd_(pd),
+                       std::mutex* buf_mtx, CheckpointSendGate* send_gate = nullptr)
+        : send_gate_(send_gate), ctx_(ctx), pd_(pd),
           send_cq_(nullptr), recv_cq_(nullptr),
           tcp_sock_(tcp_sock), peer_rank_(peer_rank),
           bufs_(bufs), buf_mtx_(buf_mtx),
@@ -145,6 +148,10 @@ public:
           max_send_sge_(1), max_recv_sge_(1), segment_sge_limit_(1),
           segment_chunk_size_(concord_rdma_chunk_size()), connected_(false)
     {
+        if (ckpt_fabric::selected()) {
+            fabric_ = std::make_unique<ckpt_fabric::Channel>(ckpt_fabric::Context::get());
+            return;
+        }
         send_cq_ = ibv_create_cq(ctx_, 256, nullptr, nullptr, 0);
         recv_cq_ = ibv_create_cq(ctx_, 256, nullptr, nullptr, 0);
         if (!send_cq_ || !recv_cq_) {
@@ -196,6 +203,7 @@ public:
 
     // Break blocking send/recv during shutdown (connection cleanup).
     void abort_connection() {
+        if (fabric_) fabric_->abort();
         connected_ = false;
         tag_stop_.store(true, std::memory_order_release);
         tag_cv_.notify_all();
@@ -215,6 +223,11 @@ public:
 
     // Exchange QP info with peer over TCP then connect QP
     void exchange_and_connect() {
+        if (fabric_) {
+            fabric_->connect(tcp_sock_);
+            connected_ = true;
+            return;
+        }
         RdmaConnInfo local = get_local_info();
         RdmaConnInfo remote;
         memset(&remote, 0, sizeof(remote));
@@ -271,7 +284,7 @@ public:
         if (done_cb) done_cb();
 
         ibv_mr* mr = find_mr((uintptr_t)data, size);
-        if (!mr) {
+        if (!mr && !fabric_) {
             throw std::runtime_error(
                 "Concord RDMA: unregistered send buffer (addr=0x" +
                 std::to_string((uintptr_t)data) + " size=" + std::to_string(size) + ")");
@@ -350,7 +363,7 @@ public:
         if (done_cb) done_cb();
 
         ibv_mr* mr = find_mr((uintptr_t)buf, size);
-        if (!mr) {
+        if (!mr && !fabric_) {
             throw std::runtime_error(
                 "Concord RDMA: unregistered recv buffer (addr=0x" +
                 std::to_string((uintptr_t)buf) + " size=" + std::to_string(size) + ")");
@@ -436,15 +449,53 @@ private:
         _send_chunked(data, total, mr, wait_cb, done_cb);
     }
 
+    void fabric_segments_(const std::vector<std::pair<uintptr_t, size_t>>& segments,
+                          size_t total, bool sending,
+                          const std::function<void()>& wait_cb,
+                          const std::function<void()>& done_cb) {
+        size_t index = 0, within = 0;
+        std::vector<uint8_t> scratch;
+        for (size_t offset = 0; offset < total;) {
+            if (sending && send_gate_) send_gate_->wait(true);
+            if (wait_cb) wait_cb();
+            size_t bytes = std::min(total - offset, concord_rdma_chunk_size());
+            while (index < segments.size() && within == segments[index].second) { ++index; within = 0; }
+            if (index >= segments.size()) throw std::runtime_error("Concord fabric: incomplete segments");
+            if (segments[index].second - within >= bytes) {
+                auto* address = reinterpret_cast<uint8_t*>(segments[index].first + within);
+                if (sending) fabric_->send(address, bytes); else fabric_->recv(address, bytes);
+                within += bytes;
+            } else {
+                scratch.resize(bytes);
+                size_t remaining = bytes, position = 0;
+                if (!sending) fabric_->recv(scratch.data(), bytes);
+                while (remaining) {
+                    while (index < segments.size() && within == segments[index].second) { ++index; within = 0; }
+                    if (index >= segments.size()) throw std::runtime_error("Concord fabric: incomplete scatter chunk");
+                    const size_t count = std::min(remaining, segments[index].second - within);
+                    auto* address = reinterpret_cast<uint8_t*>(segments[index].first + within);
+                    if (sending) std::memcpy(scratch.data() + position, address, count);
+                    else std::memcpy(address, scratch.data() + position, count);
+                    within += count; remaining -= count; position += count;
+                }
+                if (sending) fabric_->send(scratch.data(), bytes);
+            }
+            offset += bytes;
+            if (done_cb) done_cb();
+        }
+    }
+
     void send_segments_chunked_(
             const std::vector<std::pair<uintptr_t, size_t>>& segments,
             size_t total,
             const std::function<void()>& wait_cb,
             const std::function<void()>& done_cb) {
+        if (fabric_) { fabric_segments_(segments, total, true, wait_cb, done_cb); return; }
         size_t segment_idx = 0;
         size_t segment_offset = 0;
         size_t remaining = total;
         while (remaining > 0) {
+            if (send_gate_) send_gate_->wait(true);
             if (wait_cb) wait_cb();
             size_t message_remaining = std::min(remaining, segment_chunk_size_);
             std::vector<ibv_sge> sges;
@@ -460,7 +511,7 @@ private:
                 const auto& segment = segments[segment_idx];
                 size_t length = std::min(message_remaining, segment.second - segment_offset);
                 ibv_mr* mr = find_mr(segment.first + segment_offset, length);
-                if (!mr)
+                if (!mr && !fabric_)
                     throw std::runtime_error(
                         "Concord RDMA: unregistered scatter segment addr=" +
                         std::to_string(segment.first + segment_offset) +
@@ -498,7 +549,7 @@ private:
             if (segment.second > std::numeric_limits<size_t>::max() - total)
                 throw std::runtime_error("Concord RDMA: segment size overflow");
             total += segment.second;
-            if (!find_mr(segment.first, segment.second))
+            if (!fabric_ && !find_mr(segment.first, segment.second))
                 throw std::runtime_error(
                     std::string("Concord RDMA: unregistered ") + operation +
                     " segment addr=" + std::to_string(segment.first) +
@@ -514,6 +565,7 @@ private:
             size_t total,
             const std::function<void()>& wait_cb,
             const std::function<void()>& done_cb) {
+        if (fabric_) { fabric_segments_(segments, total, false, wait_cb, done_cb); return; }
         size_t segment_idx = 0;
         size_t segment_offset = 0;
         size_t remaining = total;
@@ -534,7 +586,7 @@ private:
                 const size_t length = std::min(message_remaining,
                                                segment.second - segment_offset);
                 ibv_mr* mr = find_mr(segment.first + segment_offset, length);
-                if (!mr)
+                if (!mr && !fabric_)
                     throw std::runtime_error("Concord RDMA: receive segment MR disappeared");
                 ibv_sge sge{};
                 sge.addr = static_cast<uint64_t>(segment.first + segment_offset);
@@ -565,8 +617,13 @@ private:
     void _send_chunked(const uint8_t* data, size_t total, ibv_mr* mr,
                        const std::function<void()>& wait_cb,
                        const std::function<void()>& done_cb) {
+        if (fabric_) {
+            fabric_segments_({{reinterpret_cast<uintptr_t>(data), total}}, total, true, wait_cb, done_cb);
+            return;
+        }
         size_t remaining = total, offset = 0;
         while (remaining > 0) {
+            if (send_gate_) send_gate_->wait(true);
             if (wait_cb) wait_cb();
             size_t nchunks = (std::min(remaining, concord_rdma_chunk_size()) + concord_rdma_chunk_size() - 1) / concord_rdma_chunk_size();
             std::vector<ibv_sge> sge(nchunks);
@@ -594,6 +651,11 @@ private:
     }
 
     int post_recv_chunked_(uint8_t* buf, size_t total, ibv_mr* mr) {
+        if (fabric_) {
+            if (!total) return 0;
+            fabric_->post_recv(buf, std::min(total, concord_rdma_chunk_size()));
+            return 1;
+        }
         size_t remaining = total, offset = 0;
         int posted = 0;
         while (remaining > 0) {
@@ -625,6 +687,10 @@ private:
     void _recv_chunked(uint8_t* buf, size_t total, ibv_mr* mr,
                        const std::function<void()>& wait_cb,
                        const std::function<void()>& done_cb) {
+        if (fabric_) {
+            fabric_segments_({{reinterpret_cast<uintptr_t>(buf), total}}, total, false, wait_cb, done_cb);
+            return;
+        }
         size_t remaining = total, offset = 0;
         while (remaining > 0) {
             if (wait_cb) wait_cb();
@@ -667,6 +733,8 @@ private:
         }
     }
 
+    std::unique_ptr<ckpt_fabric::Channel> fabric_;
+    CheckpointSendGate* send_gate_;
     ibv_context* ctx_;
     ibv_pd* pd_;
     ibv_cq* send_cq_;
@@ -784,7 +852,7 @@ private:
                     if (size > capacity)
                         throw std::runtime_error("prepared tagged receive exceeds capacity");
                     ibv_mr* mr = find_mr(reinterpret_cast<uintptr_t>(buffer), size);
-                    if (!mr) throw std::runtime_error("unregistered prepared tagged receive buffer");
+                    if (!mr && !fabric_) throw std::runtime_error("unregistered prepared tagged receive buffer");
                     completions = post_recv_chunked_(buffer, size, mr);
                 } catch (const std::exception& e) {
                     error = e.what();
@@ -872,7 +940,7 @@ public:
                    ack_max, ack_wait_us, std::memory_order_relaxed)) {}
         if (done_cb) done_cb();
         ibv_mr* mr = find_mr((uintptr_t)data, size);
-        if (!mr)
+        if (!mr && !fabric_)
             throw std::runtime_error("Concord RDMA: unregistered tagged send buffer");
         send_chunked(data, size, mr, wait_cb, done_cb);
     }
@@ -926,7 +994,7 @@ public:
     void prepare_tagged_recv(uint64_t tag, uint8_t* buf, size_t capacity) {
         if (!buf || capacity == 0)
             throw std::runtime_error("Concord prepared tagged receive: empty target");
-        if (!find_mr(reinterpret_cast<uintptr_t>(buf), capacity))
+        if (!fabric_ && !find_mr(reinterpret_cast<uintptr_t>(buf), capacity))
             throw std::runtime_error("Concord prepared tagged receive: unregistered target");
         std::lock_guard<std::mutex> lk(tag_mtx_);
         if (prepared_tagged_recvs_.count(tag) || pending_data_sizes_.count(tag))
@@ -961,7 +1029,16 @@ public:
             throw std::runtime_error("Concord prepared tagged receive: channel stopped");
         {
             std::lock_guard<std::mutex> recv_lock(recv_mtx_);
-            poll_cq(recv_cq_, completions);
+            if (fabric_) {
+                if (completions) fabric_->wait_recv();
+                uint8_t* buffer;
+                { std::lock_guard<std::mutex> lk(tag_mtx_); buffer = prepared_tagged_recvs_.at(tag).buffer; }
+                for (size_t offset = std::min(size, concord_rdma_chunk_size()); offset < size;) {
+                    size_t count = std::min(size - offset, concord_rdma_chunk_size());
+                    fabric_->recv(buffer + offset, count);
+                    offset += count;
+                }
+            } else poll_cq(recv_cq_, completions);
         }
         {
             std::lock_guard<std::mutex> lk(tag_mtx_);
@@ -998,7 +1075,7 @@ public:
                                      " (tag=" + std::to_string(tag) + ")");
         }
         ibv_mr* mr = find_mr((uintptr_t)buf, size);
-        if (!mr) {
+        if (!mr && !fabric_) {
             throw std::runtime_error("Concord RDMA: unregistered tagged recv buffer");
         }
         std::lock_guard<std::mutex> lock(recv_mtx_);
@@ -1207,6 +1284,7 @@ public:
     }
 
     void stop() {
+        send_gate_.set_async_save(false);
         if (stopped_.exchange(true)) return;
 
         stop_recovery_runtime();
@@ -1335,7 +1413,7 @@ public:
             }
             auto ch = std::make_unique<ConcordRdmaChannel>(
                 rdma_ctx_, rdma_pd_,
-                sock, peer, &registered_bufs_, &buf_mtx_);
+                sock, peer, &registered_bufs_, &buf_mtx_, &send_gate_);
             ch->exchange_and_connect();
             channels_[peer][lane] = ch.release();
             channel_owners_.push_back(
@@ -1369,7 +1447,7 @@ public:
                 }
                 auto ch = std::make_unique<ConcordRdmaChannel>(
                     rdma_ctx_, rdma_pd_,
-                    sock, peer, &registered_bufs_, &buf_mtx_);
+                    sock, peer, &registered_bufs_, &buf_mtx_, &send_gate_);
                 ch->exchange_and_connect();
                 channels_[peer][lane] = ch.release();
                 channel_owners_.push_back(
@@ -1405,7 +1483,9 @@ public:
         }
 
         // Start per-stripe workers (needs stripe_plans_ populated)
-        mirror_worker_init();
+        // Host-only fabric channels do not create a CUDA mirror stream. The
+        // Python training manager rejects this backend until FI_HMEM is added.
+        if (!fabric_context_) mirror_worker_init();
         init_stripe_workers();
     }
 
@@ -1422,6 +1502,7 @@ public:
     }
 
     void unregister_buffer(uintptr_t addr) {
+        if (fabric_context_) fabric_context_->unregister_buffer(addr);
         std::lock_guard<std::mutex> lk(buf_mtx_);
         auto it = registered_bufs_.find(addr);
         if (it != registered_bufs_.end()) {
@@ -1440,6 +1521,7 @@ public:
         }
         std::lock_guard<std::mutex> lk(buf_mtx_);
         for (uintptr_t addr : recovery_buffer_addrs_) {
+            if (fabric_context_) fabric_context_->unregister_buffer(addr);
             auto it = registered_bufs_.find(addr);
             if (it == registered_bufs_.end()) continue;
             if (it->second.mr) ibv_dereg_mr(it->second.mr);
@@ -1450,6 +1532,7 @@ public:
 
     // ---- GDR capability detection ----
     static bool gdr_available() {
+        if (ckpt_fabric::selected()) return false;
         // Check for nvidia-peermem kernel module — enables GPU memory as ibv MR
         std::ifstream mod("/proc/modules");
         if (!mod) return false;
@@ -2121,11 +2204,13 @@ public:
 
 private:
     void register_buffer_(uintptr_t addr, size_t size, bool recovery_buffer) {
-        if (!rdma_pd_) return;
-        ibv_mr* mr = ibv_reg_mr(rdma_pd_, (void*)addr, size,
-                                 IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
-                                 IBV_ACCESS_REMOTE_READ);
-        if (!mr) {
+        if (!fabric_context_ && !rdma_pd_) return;
+        ibv_mr* mr = nullptr;
+        if (fabric_context_) fabric_context_->register_buffer(addr, size);
+        else mr = ibv_reg_mr(rdma_pd_, (void*)addr, size,
+                            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                            IBV_ACCESS_REMOTE_READ);
+        if (!fabric_context_ && !mr) {
             if (require_registered_mr_) {
                 throw std::runtime_error(
                     "Concord RDMA: ibv_reg_mr failed for save pipeline (addr=0x" +
@@ -2534,13 +2619,16 @@ private:
             const std::vector<RsEncodeJob>* jobs = rs_pool_shared_jobs_;
             lk.unlock();
 
-            if (jobs != nullptr) {
-                const uint64_t compute_t0 = concord_now_us();
-                rs_pool_execute_batch_slice(*jobs, wid);
-                rs_pool_worker_elapsed_us_[wid].store(
-                    concord_now_us() - compute_t0, std::memory_order_release);
-            } else {
-                rs_pool_execute_slice(job, wid);
+            {
+                ckpt_profile::CpuProfiler::Scope profile(bench_cpu_profiler_, false, false, wid);
+                if (jobs != nullptr) {
+                    const uint64_t compute_t0 = concord_now_us();
+                    rs_pool_execute_batch_slice(*jobs, wid);
+                    rs_pool_worker_elapsed_us_[wid].store(
+                        concord_now_us() - compute_t0, std::memory_order_release);
+                } else {
+                    rs_pool_execute_slice(job, wid);
+                }
             }
 
             {
@@ -2695,6 +2783,7 @@ private:
     }
 
     void rs_pool_run_parallel_encode(const RsEncodeJob& job) {
+        ckpt_profile::CpuProfiler::Scope profile(bench_cpu_profiler_, false, true);
         {
             std::lock_guard<std::mutex> publish(rs_pool_mutex_);
             if (stopped_) return;
@@ -2716,6 +2805,7 @@ private:
     // `jobs` must stay alive until this call returns.
     void rs_pool_run_parallel_encode_batch(const std::vector<RsEncodeJob>& jobs) {
         if (jobs.empty()) return;
+        ckpt_profile::CpuProfiler::Scope profile(bench_cpu_profiler_, false, true);
         const uint64_t plan_t0 = concord_now_us();
         rs_pool_build_batch_plan(jobs);
         save_encode_pool_plan_total_us_.fetch_add(
@@ -2783,6 +2873,7 @@ private:
     std::atomic<uint64_t> save_net_start_us_{0};
     std::atomic<uint64_t> save_net_end_us_{0};
     std::atomic<uint64_t> save_encode_total_us_{0};
+    ckpt_profile::CpuProfiler& bench_cpu_profiler_ = ckpt_profile::process_cpu_profiler();
     std::atomic<uint64_t> save_encode_wait_total_us_{0};
     std::atomic<uint64_t> save_encode_batch_dispatches_{0};
     std::atomic<uint64_t> save_encode_batch_jobs_{0};
@@ -2836,7 +2927,7 @@ private:
     uint64_t aggregate_parity_generation_ = 0;
     std::mutex encode_done_mtx_;
     std::condition_variable encode_done_cv_;
-    std::atomic<int> async_parity_pause_count_{0};
+    CheckpointSendGate send_gate_;
     std::mutex async_parity_send_order_mtx_;
     std::mutex async_parity_order_mtx_;
     std::condition_variable async_parity_order_cv_;
@@ -2883,22 +2974,13 @@ private:
     }
 
     void _wait_if_paused() {
-        while (async_parity_pause_count_.load(std::memory_order_acquire) > 0) {
-            if (debug_) {
-                static int log_counter = 0;
-                if (++log_counter % 1000 == 1)
-                    std::cerr << "[CONCORD-DEBUG] rank " << rank_in_group_
-                              << " async P2 paused (refcount="
-                              << async_parity_pause_count_.load() << ")" << std::endl;
-            }
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
-        }
+        send_gate_.wait();
     }
 
     void _async_rdma_begin() {
         while (true) {
             async_parity_inflight_.fetch_add(1, std::memory_order_acq_rel);
-            if (async_parity_pause_count_.load(std::memory_order_acquire) == 0) {
+            if (send_gate_.pause_count() == 0) {
                 return;
             }
             _async_rdma_end();
@@ -3520,6 +3602,8 @@ public:
         encode_layer_stripes_batch(stripe_ids, data_addrs, primary_parity_addrs, deferred_parity_addrs,
                                    std::vector<size_t>(stripe_ids.size(), block_size));
     }
+
+    std::map<std::string, double> get_bench_cpu_stats() const { return bench_cpu_profiler_.stats(); }
 
     void reset_ft_timing_stats() {
         for (auto& peer_row : channels_)
@@ -4222,29 +4306,19 @@ public:
     }
 
     void inc_pause_async_p2p() {
-        // The pause count gates new asynchronous parity RDMA; in-flight work retains ownership until completion.
-        int prev = async_parity_pause_count_.fetch_add(1, std::memory_order_acq_rel);
-        if (debug_)
-            std::cerr << "[CONCORD-DEBUG] rank " << rank_in_group_
-                      << " inc_pause_async_p2p prev=" << prev
-                      << " -> paused new async RDMA" << std::endl;
+        send_gate_.inc_pause();
     }
 
     void dec_pause_async_p2p() {
-        int current = async_parity_pause_count_.load(std::memory_order_acquire);
-        while (current > 0) {
-            if (async_parity_pause_count_.compare_exchange_weak(
-                    current, current - 1,
-                    std::memory_order_acq_rel, std::memory_order_acquire)) {
-                if (debug_)
-                    std::cerr << "[CONCORD-DEBUG] rank " << rank_in_group_
-                              << " dec_pause_async_p2p prev=" << current << std::endl;
-                return;
-            }
-        }
-        if (debug_)
-            std::cerr << "[CONCORD-DEBUG] rank " << rank_in_group_
-                      << " dec_pause_async_p2p ignored underflow" << std::endl;
+        send_gate_.dec_pause();
+    }
+
+    void set_async_save_sends(bool enabled) { send_gate_.set_async_save(enabled); }
+    std::map<std::string, double> get_send_pause_stats() const {
+        return {{"pause_count", send_gate_.pause_count()},
+                {"waiters", send_gate_.waiters()},
+                {"wait_s", send_gate_.wait_us() / 1e6},
+                {"chunks", static_cast<double>(send_gate_.chunks())}};
     }
 
     void wait_mirror_completion() {
@@ -4951,6 +5025,10 @@ private:
 
     // ---- RDMA device init ----
     void init_ibv_() {
+        if (ckpt_fabric::selected()) {
+            fabric_context_ = ckpt_fabric::Context::get();
+            return;
+        }
         if (ibv_fork_init() != 0)
             std::cerr << "[Concord RDMA] WARNING: ibv_fork_init() failed" << std::endl;
 
@@ -5193,6 +5271,7 @@ private:
     // RDMA
     ibv_context* rdma_ctx_;
     ibv_pd* rdma_pd_;
+    std::shared_ptr<ckpt_fabric::Context> fabric_context_;
 
     // Topology
     int group_size_ = 0;
@@ -5314,7 +5393,9 @@ private:
 // pybind11 module
 // ---------------------------------------------------------------------------
 PYBIND11_MODULE(concord_native, m) {
+    m.def("get_bench_cpu_stats", [] { return ckpt_profile::process_cpu_profiler().stats(); });
     py::class_<ConcordNative>(m, "ConcordNative")
+        .def("get_bench_cpu_stats", &ConcordNative::get_bench_cpu_stats)
         .def_static("async_save_gil_safe", []() { return true; },
                     "Native save waits release the GIL for complete async checkpointing")
         .def(py::init<const std::string&, int, int>(), py::arg("poa_file_path"),
@@ -5550,6 +5631,8 @@ PYBIND11_MODULE(concord_native, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("inc_pause_async_p2p", &ConcordNative::inc_pause_async_p2p)
         .def("dec_pause_async_p2p", &ConcordNative::dec_pause_async_p2p)
+        .def("set_async_save_sends", &ConcordNative::set_async_save_sends)
+        .def("get_send_pause_stats", &ConcordNative::get_send_pause_stats)
         .def("start_mirror_worker", &ConcordNative::start_mirror_worker)
         .def("wait_mirror_completion", &ConcordNative::wait_mirror_completion,
              py::call_guard<py::gil_scoped_release>());

@@ -2356,7 +2356,10 @@ def _add_checkpointing_args(parser):
                             ' Makes DistributedOptimizer checkpoint non-reshardable.')
     group.add_argument('--async-save', action='store_true', default=None,
                        help='Apply async checkpointing save. Currently works only with'
-                            '`torch_dist` distributed checkpoint format.')
+                            ' torch_dist distributed checkpoints or supported legacy schemes.')
+    group.add_argument('--async-save-communication-priority', action='store_true',
+                       help='Experimental Gemini/Concord --async-save send gating: prioritize'
+                            ' PP communication using the Concord async-parity call scope.')
     group.add_argument('--ckpt-fully-parallel-load', action='store_true',
                        help='Apply full load parallelization across DP for'
                             ' distributed checkpoints.')

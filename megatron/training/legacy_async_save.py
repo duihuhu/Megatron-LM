@@ -36,6 +36,12 @@ def uses_legacy_async_save(args):
 
 
 def validate_legacy_async_save(args) -> None:
+    if getattr(args, 'async_save_communication_priority', False) and not (
+        getattr(args, 'async_save', False) and (
+            getattr(args, 'use_gemini_replicas', False) or getattr(args, 'use_concord', False)
+        )
+    ):
+        raise ValueError('--async-save-communication-priority requires Gemini/Concord --async-save')
     if not getattr(args, "async_save", False):
         return
     if getattr(args, "use_gemini_replicas", False):

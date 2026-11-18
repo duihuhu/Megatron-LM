@@ -99,6 +99,13 @@ BOOST_LIBS="-lboost_system -lpthread -libverbs $CUDA_LIB"
 # Output file
 OUTPUT_FILE="gemini_replicas_native${PYTHON_EXT_SUFFIX}"
 
+# Keep provider discovery identical to the setuptools builds. Fail on an
+# explicitly requested, missing installation before invoking the compiler.
+FABRIC_FLAGS_FILE=$(mktemp)
+trap 'rm -f "$FABRIC_FLAGS_FILE"' EXIT
+$PYTHON_CMD fabric_build.py > "$FABRIC_FLAGS_FILE"
+mapfile -t FABRIC_FLAGS < "$FABRIC_FLAGS_FILE"
+
 # Compile command
 echo ""
 echo "Compiling gemini_replicas_native.cpp..."
@@ -123,8 +130,9 @@ $CXX $CXX_FLAGS \
     $BOOST_FLAG \
     $CUDA_INCLUDE \
     gemini_replicas_native.cpp \
+    fabric_transport.cpp \
     -o "$OUTPUT_FILE" \
-    $BOOST_LIBS
+    $BOOST_LIBS "${FABRIC_FLAGS[@]}"
 
 if [ $? -eq 0 ]; then
     echo ""

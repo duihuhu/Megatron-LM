@@ -3,6 +3,8 @@
 #endif
 
 #include <torch/extension.h>
+#include "fabric_transport.h"
+#include "checkpoint_cpu_profiler.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -138,6 +140,7 @@ public:
 // RDMA Connection Channel Implementation
 class RdmaConnectionChannel : public IConnectionChannel {
 private:
+    std::unique_ptr<ckpt_fabric::Channel> fabric_;
     // RDMA resources (shared across channels)
     ibv_context* context_;
     ibv_pd* pd_;
@@ -198,6 +201,10 @@ public:
           peer_rank_(peer_rank),
           connected_(false)
     {
+        if (ckpt_fabric::selected()) {
+            fabric_ = std::make_unique<ckpt_fabric::Channel>(ckpt_fabric::Context::get());
+            return;
+        }
         // Create QP
         ibv_qp_init_attr qp_attr{};
         qp_attr.send_cq = send_cq_;
@@ -310,6 +317,11 @@ public:
     // Exchange RdmaConnInfo with peer over control socket and connect QP (aligned with Gemini: always send then recv).
     void exchange_and_connect(bool we_send_first) override {
         (void)we_send_first;
+        if (fabric_) {
+            fabric_->connect(control_sock_send_);
+            connected_ = true;
+            return;
+        }
         RdmaConnInfo local_info = get_local_conn_info();
         RdmaConnInfo remote_info;
         std::memset(&remote_info, 0, sizeof(remote_info));
@@ -349,6 +361,10 @@ public:
         }
 
         // Find registered MR or use temp buffer
+        if (fabric_) {
+            fabric_->send(data, size);
+            return;
+        }
         ibv_mr* mr = find_registered_mr(reinterpret_cast<uintptr_t>(data), size);
 
         if (!mr) {
@@ -383,9 +399,14 @@ public:
         }
 
         // Send immediate ACK
+        if (fabric_) fabric_->post_recv(buffer, size);
         uint8_t ack = 1;
         if (send(control_sock_recv_, &ack, sizeof(ack), 0) != sizeof(ack)) {
             throw std::runtime_error("Failed to send ACK");
+        }
+        if (fabric_) {
+            fabric_->wait_recv();
+            return size;
         }
 
         // Find registered MR or use temp buffer
@@ -924,6 +945,7 @@ public:
             try {
                 init_rdma_resources();
             } catch (const std::exception& e) {
+                if (ckpt_fabric::selected()) throw;
                 std::cerr << "BasicEC: RDMA initialization failed: " << e.what() << std::endl;
                 std::cerr << "BasicEC: Falling back to ASIO" << std::endl;
                 use_rdma_ = false;
@@ -959,6 +981,10 @@ public:
 
     // Buffer registration methods for RDMA
     void register_buffer(uintptr_t addr, size_t size) {
+        if (use_rdma_ && fabric_context_) {
+            fabric_context_->register_buffer(addr, size);
+            return;
+        }
         if (!use_rdma_ || !rdma_pd_) {
             return;
         }
@@ -982,6 +1008,10 @@ public:
     }
 
     void unregister_buffer(uintptr_t addr) {
+        if (fabric_context_) {
+            fabric_context_->unregister_buffer(addr);
+            return;
+        }
         if (!use_rdma_) {
             return;
         }
@@ -1356,6 +1386,8 @@ public:
         return buffers;
     }
 
+    std::map<std::string, double> get_bench_cpu_stats() const { return bench_cpu_profiler_.stats(); }
+
     void reset_encoding_completion_flags() {
         wait_for_pending_network_tasks();
         // Reset generalized flags
@@ -1603,8 +1635,8 @@ public:
             for (int i = 0; i < num_blocks; ++i) {
                 if (!sw_asio_recv_sockets_[i]) continue;
                 int sock_fd = sw_asio_recv_sockets_[i]->native_handle();
-                auto send_cq = ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
-                auto recv_cq = ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
+                auto send_cq = ckpt_fabric::selected() ? nullptr : ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
+                auto recv_cq = ckpt_fabric::selected() ? nullptr : ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
                 rdma_sw_recovery_channels_[i] = std::make_unique<RdmaConnectionChannel>(
                     rdma_context_, rdma_pd_, send_cq, recv_cq,
                     sock_fd, sock_fd, &rdma_registered_buffers_, &rdma_buffer_mutex_,
@@ -1641,7 +1673,8 @@ public:
 
         // RDMA channel for this single connection
         if (use_rdma_) {
-            if (!rdma_pd_) {
+            if (ckpt_fabric::selected()) fabric_context_ = ckpt_fabric::Context::get();
+            if (!fabric_context_ && !rdma_pd_) {
                 if (!rdma_context_) {
                     if (ibv_fork_init() != 0) {
                         std::cerr << "[BasicEC RDMA] WARNING: ibv_fork_init() failed." << std::endl;
@@ -1659,8 +1692,8 @@ public:
                 }
             }
             int sock_fd = sw_asio_send_sockets_[block_idx]->native_handle();
-            auto send_cq = ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
-            auto recv_cq = ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
+            auto send_cq = ckpt_fabric::selected() ? nullptr : ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
+            auto recv_cq = ckpt_fabric::selected() ? nullptr : ibv_create_cq(rdma_context_, 256, nullptr, nullptr, 0);
             rdma_sw_recovery_channels_[block_idx] = std::make_unique<RdmaConnectionChannel>(
                 rdma_context_, rdma_pd_, send_cq, recv_cq,
                 sock_fd, sock_fd, &rdma_registered_buffers_, &rdma_buffer_mutex_,
@@ -1677,6 +1710,7 @@ private:
 
     // RDMA resources
     bool use_rdma_;
+    std::shared_ptr<ckpt_fabric::Context> fabric_context_;
     ibv_context* rdma_context_;
     ibv_pd* rdma_pd_;
     // Legacy fixed-size RDMA arrays (referenced by named constants)
@@ -1838,6 +1872,7 @@ private:
     std::vector<unsigned char> ec_decode_tbls_;  // stable storage for decode tables
 
     std::atomic<uint64_t> save_encode_total_ns_{0};
+    ckpt_profile::CpuProfiler& bench_cpu_profiler_ = ckpt_profile::process_cpu_profiler();
     std::atomic<size_t> save_encode_op_count_{0};
     std::atomic<uint64_t> load_recv_total_ns_{0};
     std::atomic<uint64_t> load_send_total_ns_{0};
@@ -2001,6 +2036,12 @@ private:
 
     // RDMA initialization
     void init_rdma_resources() {
+        if (ckpt_fabric::selected()) {
+            fabric_context_ = ckpt_fabric::Context::get();
+            rdma_send_cqs_.resize(2 * num_channels_, nullptr);
+            rdma_recv_cqs_.resize(2 * num_channels_, nullptr);
+            return;
+        }
 
         // Must be called before any RDMA memory registration when the process may fork (e.g. multiprocessing
         // write workers). Without this, child processes get EFAULT (Bad address) when accessing RDMA-registered
@@ -2054,6 +2095,10 @@ private:
     // Legacy k=2 software-recovery RDMA resources; initialize after its ASIO channel.
     void init_rdma_software_load_resources() {
         if (!use_rdma_) return;
+        if (ckpt_fabric::selected()) {
+            fabric_context_ = ckpt_fabric::Context::get();
+            return;
+        }
         if (rdma_software_load_send_cq_ || rdma_software_load_recv_cq_) return;  // already inited
         if (!rdma_context_) {
             if (ibv_fork_init() != 0) {
@@ -2094,7 +2139,8 @@ private:
     }
 
     void init_rdma_software_load_channel() {
-        if (!use_rdma_ || !rdma_pd_ || !rdma_software_load_send_cq_ || !rdma_software_load_recv_cq_) return;
+        if (!use_rdma_ || (!fabric_context_ &&
+            (!rdma_pd_ || !rdma_software_load_send_cq_ || !rdma_software_load_recv_cq_))) return;
         if (rdma_software_load_channel_) return;  // already inited
         int rank_for_log = (rank_ >= 0) ? rank_ : 0;
         try {
@@ -2309,7 +2355,7 @@ private:
     // Create RDMA save channels using ASIO socket fds for control
     // (same pattern as the other RDMA save-channel initialization).
     void init_rdma_save_channels() {
-        if (!use_rdma_ || !rdma_pd_) return;
+        if (!use_rdma_ || (!fabric_context_ && !rdma_pd_)) return;
 
         try {
 
@@ -2338,20 +2384,27 @@ private:
             // does exchange(false). Threads avoid ordering deadlocks.
             {
                 std::vector<std::thread> ex_threads;
+                std::exception_ptr error;
+                std::mutex error_mutex;
+                auto exchange = [&](IConnectionChannel* channel, bool sending) {
+                    try { channel->exchange_and_connect(sending); }
+                    catch (...) {
+                        std::lock_guard<std::mutex> lock(error_mutex);
+                        if (!error) error = std::current_exception();
+                    }
+                };
                 ex_threads.reserve(2 * num_channels_);
                 for (int i = 0; i < num_channels_; ++i) {
-                    ex_threads.emplace_back([this, i]() {
-                        send_channels_[i]->exchange_and_connect(true);
-                    });
-                    ex_threads.emplace_back([this, i]() {
-                        recv_channels_[i]->exchange_and_connect(false);
-                    });
+                    ex_threads.emplace_back(exchange, send_channels_[i].get(), true);
+                    ex_threads.emplace_back(exchange, recv_channels_[i].get(), false);
                 }
                 for (auto& t : ex_threads) t.join();
+                if (error) std::rethrow_exception(error);
             }
 
 
         } catch (const std::exception& e) {
+            if (ckpt_fabric::selected()) throw;
             std::cerr << "[BasicEC RDMA] Save channel init failed: " << e.what()
                       << " — falling back to ASIO" << std::endl;
             use_rdma_ = false;
@@ -3026,7 +3079,10 @@ private:
             EcRsJob local_copy = ec_rs_pool_shared_job_;
             lk.unlock();
 
-            ec_rs_pool_execute_slice(local_copy, wid);
+            {
+                ckpt_profile::CpuProfiler::Scope profile(bench_cpu_profiler_, false, false, wid);
+                ec_rs_pool_execute_slice(local_copy, wid);
+            }
 
             {
                 std::lock_guard<std::mutex> guard(ec_rs_pool_mutex_);
@@ -3038,6 +3094,7 @@ private:
     }
 
     void ec_rs_pool_run_parallel(const EcRsJob& job) {
+        ckpt_profile::CpuProfiler::Scope profile(bench_cpu_profiler_, false, true);
         {
             std::lock_guard<std::mutex> publish(ec_rs_pool_mutex_);
             if (stop_.load(std::memory_order_acquire)) return;
@@ -3073,7 +3130,9 @@ private:
 }  // namespace
 
 PYBIND11_MODULE(basic_ec_native, m) {
+    m.def("get_bench_cpu_stats", [] { return ckpt_profile::process_cpu_profiler().stats(); });
     pybind11::class_<BasicECNative>(m, "BasicECNative")
+        .def("get_bench_cpu_stats", &BasicECNative::get_bench_cpu_stats)
         .def_static("async_save_gil_safe", []() { return true; })
         .def("check_save_error", &BasicECNative::check_save_error,
              pybind11::call_guard<pybind11::gil_scoped_release>())

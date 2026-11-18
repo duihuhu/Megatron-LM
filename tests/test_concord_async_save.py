@@ -354,6 +354,7 @@ def concord_worker(rank, port, directory):
             pass
 
         def _allocate_layer_stripe_bufs(self, native, layer, size):
+            self._layer_stripe_alloc_sizes[layer] = size
             receives, p1s, p2s = [], [], []
             for plan in self.stripe_plans:
                 encoder = plan.role == role_type.ENCODER
@@ -364,9 +365,6 @@ def concord_worker(rank, port, directory):
             self.layer_stripe_bufs[layer] = manager_module.LayerStripeBufs(
                 torch.zeros(6*size, dtype=torch.uint8), torch.zeros(6*size, dtype=torch.uint8),
                 receives, [p1s, p2s],
-                remote_layer_bufs={node: torch.zeros(6*size, dtype=torch.uint8)
-                                   for node in range(1, 5) if node != rank+1},
-                zero_block=torch.zeros(size, dtype=torch.uint8),
             )
 
     manager_module.ConcordManager = CPUManager

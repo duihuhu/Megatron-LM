@@ -3360,6 +3360,7 @@ def _prepare_layer_exchange_network(
 ) -> Dict[str, Any]:
     """Stage one canonical layer mirror and build deterministic RDMA tasks."""
     result = prepared["result"]
+    manager.ensure_layer_exchange_buffers(native, int(result.layer_idx))
     layer_bufs = prepared["layer_bufs"]
     layer_idx = int(result.layer_idx)
     block_size = int(result.block_size)

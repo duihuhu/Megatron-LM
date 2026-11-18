@@ -807,32 +807,6 @@ class ConcordManager:
         parity_bufs: List[List[Optional[torch.Tensor]]] = [
             [None] * self.num_stripes for _ in range(self.concord_m)
         ]
-        remote_layer_bufs: Dict[int, torch.Tensor] = {}
-        my_node = self.rank_in_group + 1 if self.rank_in_group is not None else None
-        recv_counts: Dict[int, int] = {}
-        if my_node is not None:
-            for plan in self.stripe_plans:
-                if plan.role == StripeRole.ENCODER:
-                    for src_node in plan.source_node_ids:
-                        if src_node != my_node:
-                            recv_counts[src_node] = recv_counts.get(src_node, 0) + 1
-        for node, count in recv_counts.items():
-            if count <= 0:
-                continue
-            buf = allocate_hugepage_tensor(count * block_sz, fallback_pin_memory=True)
-            buf.zero_()
-            remote_layer_bufs[node] = buf
-            addr = buf.data_ptr()
-            if addr not in self._rdma_registered_addrs:
-                native.register_buffer(addr, buf.numel())
-                self._rdma_registered_addrs.add(addr)
-        zero_block = allocate_hugepage_tensor(block_sz, fallback_pin_memory=True)
-        zero_block.zero_()
-        zero_addr = zero_block.data_ptr()
-        if zero_addr not in self._rdma_registered_addrs:
-            native.register_buffer(zero_addr, zero_block.numel())
-            self._rdma_registered_addrs.add(zero_addr)
-
         if enc_indices:
             r_slices = allocate_hugepage_slices(
                 recv_total, len(enc_indices), fallback_pin_memory=True
@@ -871,8 +845,6 @@ class ConcordManager:
             layer_mirror_cpu=layer_mirror_cpu,
             recv_bufs=recv_bufs,
             parity_bufs=parity_bufs,
-            remote_layer_bufs=remote_layer_bufs,
-            zero_block=zero_block,
             source_on_cpu=source_on_cpu,
             mirror_prefer_torch_pinned=mirror_prefer_torch_pinned,
             mirror_buffer_kind=mirror_buffer_kind,
@@ -895,6 +867,35 @@ class ConcordManager:
                 len(enc_indices),
                 len(par_indices),
             )
+
+    def ensure_layer_exchange_buffers(self, native, layer_idx: int) -> None:
+        """Allocate exchange-only storage when that save path actually uses it."""
+        layer_bufs = self.get_layer_stripe_bufs(layer_idx)
+        block_sz = self._layer_stripe_alloc_sizes[layer_idx]
+        my_node = self.rank_in_group + 1 if self.rank_in_group is not None else None
+        recv_counts: Dict[int, int] = {}
+        if my_node is not None:
+            for plan in self.stripe_plans:
+                if plan.role == StripeRole.ENCODER:
+                    for src_node in plan.source_node_ids:
+                        if src_node != my_node:
+                            recv_counts[src_node] = recv_counts.get(src_node, 0) + 1
+        for node, count in recv_counts.items():
+            if node in layer_bufs.remote_layer_bufs:
+                continue
+            buf = allocate_hugepage_tensor(count * block_sz, fallback_pin_memory=True)
+            buf.zero_()
+            layer_bufs.remote_layer_bufs[node] = buf
+            addr = buf.data_ptr()
+            native.register_buffer(addr, buf.numel())
+            self._rdma_registered_addrs.add(addr)
+        if layer_bufs.zero_block is None:
+            buf = allocate_hugepage_tensor(block_sz, fallback_pin_memory=True)
+            buf.zero_()
+            layer_bufs.zero_block = buf
+            addr = buf.data_ptr()
+            native.register_buffer(addr, buf.numel())
+            self._rdma_registered_addrs.add(addr)
 
     def _compile_stripe_plans(self) -> None:
         """Pre-compile StripePlan for each POA row."""

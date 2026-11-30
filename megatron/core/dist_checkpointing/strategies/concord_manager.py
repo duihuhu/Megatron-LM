@@ -306,7 +306,9 @@ class ConcordManager:
         if not self.use_concord:
             return
         from .fabric_config import validate_transport
-        validate_transport(True, gdr=True, scheme="Concord training")
+        fabric = os.environ.get('CKPT_RDMA_BACKEND', 'verbs') == 'libfabric'
+        validate_transport(True, gdr=bool(getattr(args, 'concord_gdr', False)) if fabric else True,
+                           scheme="Concord training")
         if (
             self._concord_native is not None
             and self.stripe_plans
@@ -343,7 +345,7 @@ class ConcordManager:
 
         native = self._concord_native
         if native is not None:
-            if not native.gdr_available():
+            if not fabric and not native.gdr_available():
                 raise RuntimeError(
                     "Concord requires GDR (nvidia-peermem module). "
                     "Load nvidia-peermem and ensure IB GPU Direct RDMA is available."
@@ -354,7 +356,7 @@ class ConcordManager:
                 native.set_debug(True)
         if _concord_debug_enabled():
             logger.debug(
-                "Concord: GDR required (enabled), n=%d num_stripes=%d",
+                "Concord: native buffers initialized, n=%d num_stripes=%d",
                 self.concord_n,
                 self.num_stripes,
             )
@@ -725,6 +727,9 @@ class ConcordManager:
                 )
             return
 
+        if os.environ.get('CKPT_RDMA_BACKEND', 'verbs') == 'libfabric':
+            raise RuntimeError('Concord libfabric does not support legacy default CUDA buffers')
+
         recv_total = self.concord_k * default_block_size
         self.data_buffer = torch.empty(default_block_size, dtype=torch.uint8, device="cuda")
         native.register_buffer(self.data_buffer.data_ptr(), self.data_buffer.numel())
@@ -744,6 +749,7 @@ class ConcordManager:
         self, native, layer_idx: int, block_sz: int, source_on_cpu: bool = False
     ) -> None:
         """Allocate per-stripe buffers for one layer (grows-only per layer_idx)."""
+        source_on_cpu = source_on_cpu or os.environ.get('CKPT_RDMA_BACKEND', 'verbs') == 'libfabric'
         prefer_torch_pinned = _save_prefer_torch_pinned() if not source_on_cpu else False
         mirror_prefer_torch_pinned = prefer_torch_pinned
         prev = self._layer_stripe_alloc_sizes.get(layer_idx, 0)

@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #ifndef CKPT_LIBFABRIC_ENABLED
 #define CKPT_LIBFABRIC_ENABLED 0
@@ -238,7 +239,9 @@ void Context::unregister_buffer(uintptr_t address) {
 struct Channel::Impl {
     struct Operation {
         fi_context context{};
-        std::shared_ptr<Region> region;
+        std::vector<std::shared_ptr<Region>> regions;
+        std::vector<iovec> iov;
+        std::vector<void*> descriptors;
         size_t size = 0;
         bool sending = false;
         bool done = false;
@@ -319,11 +322,29 @@ struct Channel::Impl {
     }
 
     std::shared_ptr<Operation> post(void* data, size_t size, bool sending) {
+        return postv({{reinterpret_cast<uintptr_t>(data), size}}, sending);
+    }
+
+    std::shared_ptr<Operation> postv(
+            const std::vector<std::pair<uintptr_t, size_t>>& segments, bool sending) {
+        const auto* info = context->impl_->info;
+        const size_t limit = sending ? info->tx_attr->iov_limit : info->rx_attr->iov_limit;
+        if (segments.empty() || segments.size() > limit)
+            throw std::runtime_error("Fabric message exceeds provider iov limit");
         auto operation = std::make_shared<Operation>();
-        operation->size = size;
         operation->sending = sending;
-        operation->region = context->impl_->region(reinterpret_cast<uintptr_t>(data), size);
-        void* descriptor = operation->region ? fi_mr_desc(operation->region->mr) : nullptr;
+        operation->regions.reserve(segments.size());
+        operation->iov.reserve(segments.size());
+        operation->descriptors.reserve(segments.size());
+        for (const auto& segment : segments) {
+            if (segment.second > std::numeric_limits<size_t>::max() - operation->size)
+                throw std::runtime_error("Fabric message size overflow");
+            operation->size += segment.second;
+            auto region = context->impl_->region(segment.first, segment.second);
+            operation->iov.push_back({reinterpret_cast<void*>(segment.first), segment.second});
+            operation->descriptors.push_back(region ? fi_mr_desc(region->mr) : nullptr);
+            operation->regions.push_back(std::move(region));
+        }
         const auto until = deadline();
         while (true) {
             {
@@ -331,8 +352,10 @@ struct Channel::Impl {
                 healthy();
                 if (peer == FI_ADDR_UNSPEC) throw std::runtime_error("Fabric channel is not connected");
                 const auto result = sending
-                    ? fi_send(endpoint, data, size, descriptor, peer, &operation->context)
-                    : fi_recv(endpoint, data, size, descriptor, peer, &operation->context);
+                    ? fi_sendv(endpoint, operation->iov.data(), operation->descriptors.data(),
+                               operation->iov.size(), peer, &operation->context)
+                    : fi_recvv(endpoint, operation->iov.data(), operation->descriptors.data(),
+                               operation->iov.size(), peer, &operation->context);
                 if (!result) {
                     pending.emplace(&operation->context, operation);
                     return operation;
@@ -419,6 +442,14 @@ void Channel::connect(int socket) {
 }
 
 void Channel::send(const void* data, size_t size) { impl_->wait(impl_->post(const_cast<void*>(data), size, true)); }
+size_t Channel::max_send_iov() const { return impl_->context->impl_->info->tx_attr->iov_limit; }
+size_t Channel::max_recv_iov() const { return impl_->context->impl_->info->rx_attr->iov_limit; }
+void Channel::sendv(const std::vector<std::pair<uintptr_t, size_t>>& segments) {
+    impl_->wait(impl_->postv(segments, true));
+}
+void Channel::recvv(const std::vector<std::pair<uintptr_t, size_t>>& segments) {
+    impl_->wait(impl_->postv(segments, false));
+}
 void Channel::post_recv(void* data, size_t size) {
     auto operation = impl_->post(data, size, false);
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -456,6 +487,10 @@ Channel::~Channel() = default;
 void Channel::connect(int) { unavailable(); }
 void Channel::send(const void*, size_t) { unavailable(); }
 void Channel::recv(void*, size_t) { unavailable(); }
+size_t Channel::max_send_iov() const { unavailable(); return 0; }
+size_t Channel::max_recv_iov() const { unavailable(); return 0; }
+void Channel::sendv(const std::vector<std::pair<uintptr_t, size_t>>&) { unavailable(); }
+void Channel::recvv(const std::vector<std::pair<uintptr_t, size_t>>&) { unavailable(); }
 void Channel::post_recv(void*, size_t) { unavailable(); }
 void Channel::wait_recv() { unavailable(); }
 void Channel::abort() {}

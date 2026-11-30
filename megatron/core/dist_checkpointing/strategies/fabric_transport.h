@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 // Host-memory payload transport. Existing native workers own scheduling and
 // their TCP sockets still carry size/ready/tag messages.
@@ -39,6 +41,11 @@ public:
     void connect(int bootstrap_socket);
     void send(const void* data, size_t size);
     void recv(void* data, size_t size);
+    // One wire message, directly backed by the caller's registered fragments.
+    size_t max_send_iov() const;
+    size_t max_recv_iov() const;
+    void sendv(const std::vector<std::pair<uintptr_t, size_t>>& segments);
+    void recvv(const std::vector<std::pair<uintptr_t, size_t>>& segments);
     // Post receives before acknowledging readiness on the TCP control plane;
     // wait_recv consumes them in posting order. One receive consumer per lane.
     void post_recv(void* data, size_t size);

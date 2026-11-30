@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -459,24 +460,33 @@ private:
             if (sending && send_gate_) send_gate_->wait(true);
             if (wait_cb) wait_cb();
             size_t bytes = std::min(total - offset, concord_rdma_chunk_size());
-            while (index < segments.size() && within == segments[index].second) { ++index; within = 0; }
-            if (index >= segments.size()) throw std::runtime_error("Concord fabric: incomplete segments");
-            if (segments[index].second - within >= bytes) {
-                auto* address = reinterpret_cast<uint8_t*>(segments[index].first + within);
-                if (sending) fabric_->send(address, bytes); else fabric_->recv(address, bytes);
-                within += bytes;
+            std::vector<std::pair<uintptr_t, size_t>> message;
+            message.reserve(4);
+            for (size_t remaining = bytes; remaining;) {
+                while (index < segments.size() && within == segments[index].second) { ++index; within = 0; }
+                if (index >= segments.size()) throw std::runtime_error("Concord fabric: incomplete segments");
+                const size_t count = std::min(remaining, segments[index].second - within);
+                const uintptr_t address = segments[index].first + within;
+                if (!message.empty() && message.back().first + message.back().second == address)
+                    message.back().second += count;
+                else message.emplace_back(address, count);
+                within += count;
+                remaining -= count;
+            }
+            const size_t iov_limit = sending ? fabric_->max_send_iov() : fabric_->max_recv_iov();
+            if (message.size() <= iov_limit) {
+                if (sending) fabric_->sendv(message); else fabric_->recvv(message);
             } else {
+                // Keep identical 64 MiB wire boundaries even when a chunk has
+                // more fragments than this provider can handle directly.
                 scratch.resize(bytes);
-                size_t remaining = bytes, position = 0;
+                size_t position = 0;
                 if (!sending) fabric_->recv(scratch.data(), bytes);
-                while (remaining) {
-                    while (index < segments.size() && within == segments[index].second) { ++index; within = 0; }
-                    if (index >= segments.size()) throw std::runtime_error("Concord fabric: incomplete scatter chunk");
-                    const size_t count = std::min(remaining, segments[index].second - within);
-                    auto* address = reinterpret_cast<uint8_t*>(segments[index].first + within);
-                    if (sending) std::memcpy(scratch.data() + position, address, count);
-                    else std::memcpy(address, scratch.data() + position, count);
-                    within += count; remaining -= count; position += count;
+                for (const auto& fragment : message) {
+                    auto* address = reinterpret_cast<uint8_t*>(fragment.first);
+                    if (sending) std::memcpy(scratch.data() + position, address, fragment.second);
+                    else std::memcpy(address, scratch.data() + position, fragment.second);
+                    position += fragment.second;
                 }
                 if (sending) fabric_->send(scratch.data(), bytes);
             }
@@ -2925,6 +2935,8 @@ private:
     std::atomic<int> aggregate_parity_total_{0};
     std::atomic<int> aggregate_parity_done_{0};
     uint64_t aggregate_parity_generation_ = 0;
+    uint64_t aggregate_parity_started_ns_ = 0;
+    std::atomic<uint64_t> aggregate_parity_completed_ns_{0};
     std::mutex encode_done_mtx_;
     std::condition_variable encode_done_cv_;
     CheckpointSendGate send_gate_;
@@ -3459,6 +3471,9 @@ private:
     }
 
     void push_mirror_task_(uintptr_t gpu_addr, uintptr_t cpu_addr, size_t block_size) {
+        // Host-memory transport packs directly into its canonical CPU mirror.
+        // That buffer is already ready before source tasks are submitted.
+        if (gpu_addr == cpu_addr) return;
         MirrorTask mt{gpu_addr, cpu_addr, block_size};
         {
             std::lock_guard<std::mutex> lk(mirror_mtx_);
@@ -4081,6 +4096,23 @@ public:
     using AggregateParityTask = std::tuple<
         int, int, std::vector<std::pair<uintptr_t, size_t>>>;
 
+    static uint64_t aggregate_monotonic_ns() {
+        struct timespec stamp;
+        if (clock_gettime(CLOCK_MONOTONIC, &stamp) != 0)
+            throw std::runtime_error("Concord aggregate P2: monotonic clock failed");
+        return uint64_t(stamp.tv_sec) * 1000000000ULL + uint64_t(stamp.tv_nsec);
+    }
+
+    py::dict get_aggregate_parity_timing() const {
+        py::dict result;
+        result["generation"] = aggregate_parity_generation_;
+        result["started_monotonic_ns"] = aggregate_parity_started_ns_;
+        result["completed_monotonic_ns"] = aggregate_parity_completed_ns_.load(std::memory_order_acquire);
+        result["total_tasks"] = aggregate_parity_total_.load(std::memory_order_acquire);
+        result["completed_tasks"] = aggregate_parity_done_.load(std::memory_order_acquire);
+        return result;
+    }
+
     std::vector<int> submit_aggregate_parity(
         const std::vector<AggregateParityTask>& send_tasks,
         const std::vector<AggregateParityTask>& recv_tasks,
@@ -4097,6 +4129,9 @@ public:
         aggregate_parity_done_.store(0, std::memory_order_release);
         const int total = static_cast<int>(send_tasks.size() + recv_tasks.size());
         aggregate_parity_total_.store(total, std::memory_order_release);
+        aggregate_parity_started_ns_ = aggregate_monotonic_ns();
+        aggregate_parity_completed_ns_.store(total == 0 ? aggregate_parity_started_ns_ : 0,
+                                             std::memory_order_release);
 
         auto launch = [this, generation](
                 bool is_send, int peer, int lane,
@@ -4136,6 +4171,13 @@ public:
                             throw std::runtime_error("Concord aggregate P2: short receive");
                     }
                     record_save_net_end_(concord_now_us());
+                    // Timestamp the actual native transfer completion, before Python
+                    // reacquires the GIL. The maximum covers every send and receive.
+                    const uint64_t completed = aggregate_monotonic_ns();
+                    uint64_t previous = aggregate_parity_completed_ns_.load(std::memory_order_relaxed);
+                    while (previous < completed &&
+                           !aggregate_parity_completed_ns_.compare_exchange_weak(
+                               previous, completed, std::memory_order_release, std::memory_order_relaxed)) {}
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(aggregate_parity_mtx_);
                     if (!aggregate_parity_error_) aggregate_parity_error_ = std::current_exception();
@@ -5622,6 +5664,7 @@ PYBIND11_MODULE(concord_native, m) {
              py::arg("send_tasks"), py::arg("recv_tasks"), py::arg("generation"))
         .def("wait_aggregate_p2", &ConcordNative::wait_aggregate_parity,
              py::arg("timeout_seconds") = 300, py::call_guard<py::gil_scoped_release>())
+        .def("get_aggregate_p2_timing", &ConcordNative::get_aggregate_parity_timing)
         .def("reset_async_parity", &ConcordNative::reset_async_parity)
         .def("wait_layer", &ConcordNative::wait_layer,
              py::call_guard<py::gil_scoped_release>())

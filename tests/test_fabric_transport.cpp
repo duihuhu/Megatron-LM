@@ -53,6 +53,41 @@ void transfers(int fd, int rank) {
                 }
                 require(std::equal(source.begin(), source.begin() + size, target.begin()), "Payload mismatch");
             }
+            if (channel.max_send_iov() >= 2 && channel.max_recv_iov() >= 2) {
+                // Separate allocations on send, different fragment boundaries
+                // on receive, and changing contents to detect stale generations.
+                const size_t split = 13 * 1024 * 1024 + 13;
+                std::vector<unsigned char> first(split), second(capacity - split);
+                context->register_buffer(reinterpret_cast<uintptr_t>(first.data()), first.size());
+                context->register_buffer(reinterpret_cast<uintptr_t>(second.data()), second.size());
+                const std::vector<std::pair<uintptr_t, size_t>> send_parts = {
+                    {reinterpret_cast<uintptr_t>(first.data()), first.size()},
+                    {reinterpret_cast<uintptr_t>(second.data()), second.size()}};
+                const size_t recv_split = capacity / 2;
+                const std::vector<std::pair<uintptr_t, size_t>> recv_parts = {
+                    {reinterpret_cast<uintptr_t>(target.data()), recv_split},
+                    {reinterpret_cast<uintptr_t>(target.data() + recv_split), capacity - recv_split}};
+                for (int generation = 0; generation < 3; ++generation) {
+                    const unsigned char value = 41 + lane + generation + rank * 20;
+                    std::fill(first.begin(), first.end(), value);
+                    std::fill(second.begin(), second.end(), value + 1);
+                    std::fill(target.begin(), target.end(), 0);
+                    if (rank == 0) {
+                        channel.sendv(send_parts);
+                        channel.recvv(recv_parts);
+                    } else {
+                        channel.recvv(recv_parts);
+                        channel.sendv(send_parts);
+                    }
+                    const unsigned char expected = 41 + lane + generation + (1 - rank) * 20;
+                    require(std::all_of(target.begin(), target.begin() + split,
+                        [expected](unsigned char v) { return v == expected; }), "Vectored first fragment mismatch");
+                    require(std::all_of(target.begin() + split, target.end(),
+                        [expected](unsigned char v) { return v == expected + 1; }), "Vectored second fragment mismatch");
+                }
+                context->unregister_buffer(reinterpret_cast<uintptr_t>(first.data()));
+                context->unregister_buffer(reinterpret_cast<uintptr_t>(second.data()));
+            }
             context->unregister_buffer(reinterpret_cast<uintptr_t>(source.data()));
             context->unregister_buffer(reinterpret_cast<uintptr_t>(target.data()));
         } catch (...) {

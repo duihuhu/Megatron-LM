@@ -31,7 +31,10 @@ from megatron.core.dist_checkpointing.strategies.state_dict_decomposer import (
     tensor_layout_size,
     unflatten_optimizer_fp32_params,
 )
-from megatron.training.legacy_io_utils import pin_payload_tensor_buffer_if_available
+from megatron.training.legacy_io_utils import (
+    pin_payload_tensor_buffer_if_available,
+    prefer_hugepage_recovery_buffers,
+)
 
 logger = getLogger(__name__)
 
@@ -1167,7 +1170,7 @@ def _recovery_prealloc_buffers(
                 )
             else:
                 buf = None
-                if pin:
+                if pin and not prefer_hugepage_recovery_buffers():
                     try:
                         buf = torch.empty(tensor_size, dtype=torch.uint8, pin_memory=True)
                     except Exception:

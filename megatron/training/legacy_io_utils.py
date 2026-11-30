@@ -190,8 +190,21 @@ def pin_payload_tensor_buffer_if_available(payload: Dict[str, Any]) -> Dict[str,
     return payload
 
 
+def prefer_hugepage_recovery_buffers() -> bool:
+    value = os.environ.get('CKPT_RECOVERY_PREFER_HUGEPAGES', '0')
+    if value not in ('0', '1'):
+        raise ValueError('CKPT_RECOVERY_PREFER_HUGEPAGES must be 0 or 1')
+    return value == '1'
+
+
 def _allocate_read_buffer(size: int, pin: bool = False) -> torch.Tensor:
     """Allocate a writable uint8 CPU tensor for raw checkpoint reads."""
+    if size > 0 and prefer_hugepage_recovery_buffers():
+        from megatron.core.dist_checkpointing.strategies.hugepage_alloc import allocate_hugepage_tensor
+        # Large ordinary-page MRs can exceed the eRDMA page-list capacity.
+        # Read directly into the final hugepage-backed buffer, without a copy.
+        return allocate_hugepage_tensor(
+            size, fallback_pin_memory=bool(pin and torch.cuda.is_available()), touch_pages=False)
     if pin and size > 0 and torch.cuda.is_available():
         try:
             return torch.empty(size, dtype=torch.uint8, pin_memory=True)

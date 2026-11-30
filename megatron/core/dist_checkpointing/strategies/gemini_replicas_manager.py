@@ -1053,8 +1053,9 @@ class GeminiReplicasManager:
         if cached is not None:
             self.unregister_buffer(cached)
         pin = self.gemini_replicas_pin_memory and torch.cuda.is_available()
+        from megatron.training.legacy_io_utils import prefer_hugepage_recovery_buffers
         buffer = None
-        if prefer_torch_pinned and pin:
+        if prefer_torch_pinned and pin and not prefer_hugepage_recovery_buffers():
             try:
                 buffer = torch.empty(size_bytes, dtype=torch.uint8, pin_memory=True)
             except Exception:

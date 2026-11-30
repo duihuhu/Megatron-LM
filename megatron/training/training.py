@@ -1677,6 +1677,8 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                 mark_recovery_to_forward_timer("concord_train_safe_point_done")
                 if getattr(args, "concord_hw_optimizer_overlap", False):
                     from megatron.training.concord_legacy import concord_start_optimizer_h2d
+                    # Status only: the recovery worker submits H2D as soon as
+                    # preparation completes, including during backward.
                     concord_optimizer_overlap_started = concord_start_optimizer_h2d(optimizer)
                 if (
                     not getattr(args, "concord_async_recovery_forward", False)

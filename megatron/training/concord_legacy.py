@@ -1590,12 +1590,18 @@ class _ConcordRecoveryService:
             if old_prepare_thread.is_alive():
                 raise RuntimeError(
                     "Concord cannot reset recovery while the previous optimizer "
-                    "CPU prepare thread is still running"
+                    "prepare/H2D submission thread is still running"
                 )
-            if _optimizer_prepare_error is not None:
-                raise RuntimeError(
-                    "Concord previous optimizer CPU prepare failed before reset"
-                ) from _optimizer_prepare_error
+            old_prepare_thread.join()
+        if _optimizer_prepare_error is not None:
+            raise RuntimeError(
+                "Concord previous optimizer preparation/H2D submission failed before reset"
+            ) from _optimizer_prepare_error
+        if (_optimizer_h2d_prepared or _optimizer_h2d_started
+                or _optimizer_h2d_copy_pairs is not None):
+            raise RuntimeError(
+                "Concord cannot reset recovery before previous optimizer H2D is finalized"
+            )
         self.role = role
         _concord_async_runtime_timing_reported = False
         self.runtime = None
@@ -1709,6 +1715,7 @@ _optimizer_h2d_started: bool = False
 _optimizer_h2d_prepared: bool = False
 _optimizer_h2d_copy_pairs: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None
 _optimizer_h2d_prepare_s: float = 0.0
+_optimizer_h2d_prepare_join_s: float = 0.0
 _optimizer_prepare_thread: Optional[threading.Thread] = None
 _optimizer_prepare_done = threading.Event()
 _optimizer_prepare_error: Optional[BaseException] = None
@@ -2533,6 +2540,9 @@ def concord_discard_pending_optimizer_state() -> bool:
 
 def concord_log_optimizer_overlap_not_started() -> None:
     """Log one diagnostic when a recovery train step never starts optimizer overlap."""
+    # The worker can submit after the last forward-side status probe.
+    if _optimizer_h2d_started:
+        return
     service = _get_active_concord_recovery_service()
     runtime = service.runtime
     pending = _pending_optimizer_state is not None
@@ -2552,9 +2562,10 @@ def concord_log_optimizer_overlap_not_started() -> None:
 
 
 def concord_prepare_optimizer_h2d(optimizer=None) -> bool:
-    """Start failed-rank optimizer CPU preparation without blocking checkpoint load."""
+    """Prepare and immediately submit failed-rank optimizer H2D in one worker."""
     global _optimizer_prepare_thread, _optimizer_prepare_error
-    if _optimizer_h2d_prepared or _pending_optimizer_state is None or optimizer is None:
+    global _optimizer_h2d_prepare_join_s
+    if _pending_optimizer_state is None or optimizer is None:
         return False
     if not _concord_hw_optimizer_overlap_enabled():
         return False
@@ -2565,8 +2576,17 @@ def concord_prepare_optimizer_h2d(optimizer=None) -> bool:
     with _optimizer_prepare_lock:
         if _optimizer_prepare_thread is not None:
             return True
+        # CUDA's current device/stream are thread-local. Capture the rank's
+        # device and prior writes here; the worker never consults its default
+        # device or the training stream after it starts.
+        device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        prior_writes = None
+        if device is not None:
+            prior_writes = torch.cuda.Event()
+            prior_writes.record(torch.cuda.current_stream(device))
         _optimizer_prepare_done.clear()
         _optimizer_prepare_error = None
+        _optimizer_h2d_prepare_join_s = 0.0
 
         def _prepare() -> None:
             global _optimizer_h2d_copy_pairs, _optimizer_h2d_prepare_s
@@ -2595,57 +2615,79 @@ def concord_prepare_optimizer_h2d(optimizer=None) -> bool:
                     cpu_offload,
                     updated,
                 )
+                # Do not wait for another forward callback: preparation may
+                # finish during the backward-only pipeline drain.
+                _submit_concord_optimizer_h2d(device, prior_writes)
             except BaseException as exc:
                 _optimizer_prepare_error = exc
             finally:
                 _optimizer_prepare_done.set()
 
         _optimizer_prepare_thread = threading.Thread(
-            target=_prepare, name="concord-optimizer-cpu-prepare", daemon=False
+            target=_prepare, name="concord-optimizer-prepare-h2d", daemon=False
         )
-        _optimizer_prepare_thread.start()
+        try:
+            _optimizer_prepare_thread.start()
+        except BaseException as exc:
+            _optimizer_prepare_error = exc
+            _optimizer_prepare_thread = None
+            _optimizer_prepare_done.set()
+            raise
     return True
 
 
-def concord_start_optimizer_h2d(optimizer=None) -> bool:
-    """Submit prepared failed-rank optimizer H2D copies once after first forward."""
+def _submit_concord_optimizer_h2d(device, prior_writes) -> None:
+    """Worker-owned submission; publish started only after recording completion."""
     global _optimizer_h2d_done_event, _optimizer_h2d_load_submit_s
     global _optimizer_h2d_start_event, _optimizer_h2d_started
     global _optimizer_h2d_start_wall_s, _optimizer_h2d_stream
     global _optimizer_h2d_copy_pairs, _optimizer_h2d_prepare_s, _optimizer_h2d_prepared
-    if _optimizer_prepare_error is not None:
-        raise RuntimeError("Concord optimizer CPU preparation failed") from _optimizer_prepare_error
-    if not _optimizer_prepare_done.is_set():
-        return False
-    if _optimizer_h2d_started or not _optimizer_h2d_prepared:
-        return False
-    if not _concord_hw_optimizer_overlap_enabled():
-        return False
     copy_pairs = _optimizer_h2d_copy_pairs or []
     _optimizer_h2d_start_wall_s = time.time()
-    _optimizer_h2d_started = True
     t_submit = time.time()
-    if torch.cuda.is_available():
-        _optimizer_h2d_stream = torch.cuda.Stream()
-        _optimizer_h2d_start_event = torch.cuda.Event(enable_timing=True)
-        _optimizer_h2d_done_event = torch.cuda.Event(enable_timing=True)
-        with torch.cuda.stream(_optimizer_h2d_stream):
-            _optimizer_h2d_start_event.record()
-            for dst, src in copy_pairs:
-                dst.copy_(src, non_blocking=True)
-            _optimizer_h2d_done_event.record()
+    if device is not None:
+        with torch.cuda.device(device):
+            for dst, _src in copy_pairs:
+                if dst.device.index != device:
+                    raise RuntimeError("Concord optimizer H2D destination is on another CUDA device")
+            _optimizer_h2d_stream = torch.cuda.Stream(device=device)
+            _optimizer_h2d_start_event = torch.cuda.Event(enable_timing=True)
+            _optimizer_h2d_done_event = torch.cuda.Event(enable_timing=True)
+            try:
+                with torch.cuda.stream(_optimizer_h2d_stream):
+                    _optimizer_h2d_stream.wait_event(prior_writes)
+                    _optimizer_h2d_start_event.record()
+                    for dst, src in copy_pairs:
+                        dst.copy_(src, non_blocking=True)
+                    _optimizer_h2d_done_event.record()
+            except BaseException:
+                # A later copy can fail after earlier copies were enqueued.
+                # Keep all source references, and drain this stream before the
+                # error becomes visible to the training thread.
+                _optimizer_h2d_stream.synchronize()
+                raise
     else:
         for dst, src in copy_pairs:
             dst.copy_(src)
     _optimizer_h2d_load_submit_s = time.time() - t_submit
+    _optimizer_h2d_started = True
     logger.debug(
         "Concord optimizer overlap started: optimizer_overlap_start_s=%.6f "
-        "optimizer_h2d_submit_s=%.6fs optimizer_h2d_tensors=%d",
+        "optimizer_h2d_submit_s=%.6fs optimizer_h2d_tensors=%d submit_thread=%s",
         _optimizer_h2d_start_wall_s,
         _optimizer_h2d_load_submit_s,
         len(copy_pairs),
+        threading.current_thread().name,
     )
-    return True
+
+
+def concord_start_optimizer_h2d(optimizer=None) -> bool:
+    """Nonblocking compatibility probe; the preparation worker owns submission."""
+    if _optimizer_prepare_error is not None:
+        raise RuntimeError(
+            "Concord optimizer preparation/H2D submission failed"
+        ) from _optimizer_prepare_error
+    return _optimizer_prepare_done.is_set() and _optimizer_h2d_started
 
 
 def concord_wait_optimizer_h2d(optimizer=None) -> bool:
@@ -2654,6 +2696,7 @@ def concord_wait_optimizer_h2d(optimizer=None) -> bool:
     global _optimizer_h2d_start_event, _optimizer_h2d_started
     global _optimizer_h2d_start_wall_s, _optimizer_h2d_stream
     global _optimizer_h2d_copy_pairs, _optimizer_h2d_prepare_s, _optimizer_h2d_prepared
+    global _optimizer_h2d_prepare_join_s
     if not _optimizer_h2d_started:
         return False
     tail_t0 = time.time()
@@ -2677,12 +2720,14 @@ def concord_wait_optimizer_h2d(optimizer=None) -> bool:
     logger.debug(
         "Concord optimizer overlap completed: optimizer_overlap_wall_span_s=%.6fs "
         "optimizer_h2d_load_s=%.6fs optimizer_h2d_submit_s=%.6fs "
-        "optimizer_tail_wait_s=%.6fs optimizer_overlap_hidden_s=%.6fs",
+        "optimizer_tail_wait_s=%.6fs optimizer_overlap_hidden_s=%.6fs "
+        "optimizer_prepare_join_wait_s=%.6fs",
         wall_span_s,
         h2d_load_s,
         _optimizer_h2d_load_submit_s,
         tail_wait_s,
         overlap_hidden_s,
+        _optimizer_h2d_prepare_join_s,
     )
     _optimizer_h2d_copy_pairs = None
     _optimizer_h2d_prepare_s = 0.0
@@ -2693,22 +2738,28 @@ def concord_wait_optimizer_h2d(optimizer=None) -> bool:
     _optimizer_h2d_start_wall_s = None
     _optimizer_h2d_load_submit_s = 0.0
     _optimizer_h2d_started = False
+    _optimizer_h2d_prepare_join_s = 0.0
     return True
 
 
 def concord_wait_for_optimizer_state(optimizer=None) -> bool:
     """Fence optimizer preparation and H2D before optimizer state is consumed."""
     global _optimizer_prepare_thread
+    global _optimizer_h2d_prepare_join_s
     if _optimizer_prepare_thread is not None:
+        join_t0 = time.perf_counter()
         _optimizer_prepare_done.wait()
         _optimizer_prepare_thread.join()
+        _optimizer_h2d_prepare_join_s = time.perf_counter() - join_t0
         _optimizer_prepare_thread = None
         if _optimizer_prepare_error is not None:
             raise RuntimeError(
-                "Concord optimizer CPU preparation failed"
+                "Concord optimizer preparation/H2D submission failed"
             ) from _optimizer_prepare_error
-    if _optimizer_h2d_prepared and not _optimizer_h2d_started:
-        concord_start_optimizer_h2d(optimizer)
+    elif _optimizer_prepare_error is not None:
+        raise RuntimeError(
+            "Concord optimizer preparation/H2D submission failed"
+        ) from _optimizer_prepare_error
     if concord_wait_optimizer_h2d(optimizer):
         return True
     if _pending_optimizer_state is None or optimizer is None:

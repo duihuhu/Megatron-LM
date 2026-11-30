@@ -2523,9 +2523,9 @@ def _add_checkpointing_args(parser):
                             'and synchronize optimizer state during the measured H2D interval '
                             'before the first forward. Disabled by default.')
     group.add_argument('--concord-hw-optimizer-overlap', action='store_true',
-                       help='Concord HW in-process benchmark only: after the first forward, '
-                            'install optimizer state on the training thread and submit H2D '
-                            'copies on a dedicated CUDA stream, then wait before optimizer.step.')
+                       help='Concord HW in-process benchmark only: prepare optimizer state '
+                            'in a background worker and immediately submit H2D copies on a '
+                            'dedicated CUDA stream, then wait before optimizer.step.')
     group.add_argument('--concord-defer-load-teardown', action='store_true',
                        help='Defer Concord native teardown after hardware recovery load '
                             'until the training/eval teardown path. The recovery worker '

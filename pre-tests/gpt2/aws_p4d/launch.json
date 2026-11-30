@@ -1,0 +1,17 @@
+{
+  "region": "us-east-1",
+  "capacity_reservation_id": "cr-00fdf44d67187c02f",
+  "instance_type": "p4d.24xlarge",
+  "count": 4,
+  "availability_zone": "us-east-1d",
+  "image_id": "ami-012ba162b9cd2729c",
+  "vpc_id": "vpc-08980cb1d2648e270",
+  "subnet_cidr": "172.31.16.0/20",
+  "resource_name": "tfm-p4d-efa-20261119",
+  "key_name": "tfm-windows-rsa-20261119",
+  "public_key_file": "~/.ssh/id_rsa.pub",
+  "identity_file": "~/.ssh/id_rsa",
+  "ssh_cidr": "0.0.0.0/0",
+  "root_volume_gib": 100,
+  "client_token": "tfm-p4d-4efa-capacity-block-20261119-v1"
+}

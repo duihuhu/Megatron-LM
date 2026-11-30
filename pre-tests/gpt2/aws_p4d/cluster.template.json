@@ -1,0 +1,25 @@
+{
+    "name":  "aws-us-east-1d-p4d",
+    "platform":  "aws-p4d",
+    "region":  "us-east-1",
+    "zone":  "us-east-1d",
+    "user":  "ubuntu",
+    "port":  22,
+    "identity_file":  "~/.ssh/id_rsa",
+    "known_hosts":  "local/aws-a100-parity-20261119/known_hosts",
+    "local_cache":  "local/aws-a100-parity-20261119",
+    "remote_repo":  "/home/ubuntu/tfm-checkpoint-benchmark/Megatron-LM",
+    "remote_python":  "/opt/pytorch/bin/python",
+    "remote_env":  {
+                       "PATH":  "/opt/pytorch/bin:/opt/amazon/efa/bin:/opt/amazon/ofi-nccl/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                       "LD_LIBRARY_PATH":  "/opt/amazon/efa/lib:/opt/amazon/efa/lib64:/opt/amazon/ofi-nccl/lib:/opt/amazon/ofi-nccl/lib64:/usr/local/cuda/lib64",
+                       "CKPT_LIBFABRIC_PREFIX":  "/opt/amazon/efa",
+                       "CUDA_HOME":  "/usr/local/cuda",
+                       "CUDNN_HOME":  "/opt/pytorch/lib/python3.12/site-packages/nvidia/cudnn"
+                   },
+    "gpus_per_node":  8,
+    "available_gpus_per_node":  8,
+    "nodes":  [
+
+              ]
+}

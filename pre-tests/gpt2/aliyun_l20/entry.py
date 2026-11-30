@@ -10,6 +10,9 @@ import sys
 import threading
 import time
 
+from process_cpu import ProcessCpuClock, verify_thread_affinities
+from benchmark_config import coding_worker_cpus
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
@@ -44,7 +47,7 @@ def main():
     if bindings:
         cpus = json.loads(bindings)[int(os.environ['LOCAL_RANK'])]
         os.sched_setaffinity(0, set(cpus))
-        value = ','.join(map(str, cpus))
+        value = ','.join(map(str, coding_worker_cpus(cpus)))
         for name in ('CONCORD_RS_CPU_LIST', 'BASIC_EC_RS_CPU_LIST',
                      'ECCHECK_ENCODE_CPU_LIST', 'ECCHECK_XOR_CPU_LIST'):
             os.environ[name] = value
@@ -71,11 +74,18 @@ def main():
     lock = threading.Lock()
     blocking_wait = 0.0
     recovery = None
+    process_clock = ProcessCpuClock(os.environ.get('EC_BENCH_PROCESS_CPU_PROFILE') == '1')
+    isolated_recovery = os.environ.get('EC_BENCH_ISOLATED_RECOVERY_CPU') == '1'
 
     def emit(event, **fields):
-        record = {'event': event, 'rank': rank, 'time': time.perf_counter(), **fields}
+        record = {'event': event, 'rank': rank, 'time': time.perf_counter(),
+                  'wall_time_ns': time.time_ns(), **fields}
         with lock:
             output.write(json.dumps(record, allow_nan=False) + '\n')
+
+    def audit_cpu_budget():
+        if process_clock.enabled and bindings:
+            verify_thread_affinities(set(cpus))
 
     original_finalize = training.maybe_finalize_async_save
 
@@ -104,9 +114,36 @@ def main():
             options.save = None
             count = int(getattr(options, '_ft_inprocess_recovery_runs_done', 0)) + 1
             before = native_cpu_snapshot(scheme) if os.environ.get('EC_BENCH_CPU_PROFILE') == '1' else {}
-            recovery = {'run': count, 'start': time.perf_counter(), 'cpu_before': before}
+            audit_cpu_budget()
+            if isolated_recovery:
+                # Fence preceding training before starting the CPU attribution window.
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                torch.distributed.barrier()
+            stamp = process_clock.snapshot()
+            recovery = {'run': count, 'start': stamp['wall_s'], 'cpu_before': before}
             emit('hw_start', recovery_run=count)
             result = original_recovery(*args, **kwargs)
+            if isolated_recovery:
+                if not result:
+                    raise RuntimeError('Isolated HW recovery callback did not execute a recovery')
+                if scheme == 'concord':
+                    module = importlib.import_module('megatron.training.concord_legacy')
+                    module.concord_wait_for_async_recovery()
+                    module.concord_drain_recovery_parity('benchmark_cpu_boundary', allow_start_pending=True)
+                    optimizer = kwargs.get('optimizer', args[1] if len(args) > 1 else None)
+                    if optimizer is None:
+                        raise RuntimeError('Cannot finish isolated Concord recovery without its optimizer')
+                    module.concord_wait_for_optimizer_state(optimizer)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                # No rank can begin training while another rank is still repairing.
+                torch.distributed.barrier()
+                end = process_clock.snapshot()
+                audit_cpu_budget()
+                emit('recovery_service_cpu', recovery_run=count, isolated=True,
+                     **process_clock.fields(stamp, end))
             emit('hw_recover_return', recovery_run=count, duration=time.perf_counter() - recovery['start'])
             return result
 
@@ -117,11 +154,15 @@ def main():
     def train_step(*args, **kwargs):
         nonlocal recovery
         iteration = int(get_args().curr_iteration) + 1
-        start, before = time.perf_counter(), blocking_wait
-        emit('step_start', iteration=iteration, start=start)
+        audit_cpu_budget()
+        stamp, before = process_clock.snapshot(), blocking_wait
+        start = stamp['wall_s']
+        emit('step_start', iteration=iteration, start=start,
+             **({'process_cpu_s': stamp['cpu_s']} if process_clock.enabled else {}))
         result = original_train(*args, **kwargs)
-        emit('train_step', iteration=iteration, start=start,
-             duration=time.perf_counter() - start,
+        end = process_clock.snapshot()
+        audit_cpu_budget()
+        emit('train_step', iteration=iteration, **process_clock.fields(stamp, end),
              optimizer_gate_wait=blocking_wait - before)
         if recovery is not None:
             after = native_cpu_snapshot(scheme) if os.environ.get('EC_BENCH_CPU_PROFILE') == '1' else {}
@@ -146,15 +187,25 @@ def main():
         save_module = importlib.import_module('megatron.training.' + module_name)
         original_save = getattr(save_module, function_name)
 
+    parity_timing = None
+    if os.environ.get('EC_BENCH_SAVE_ASYNC_PARITY') == '1':
+        if scheme != 'concord':
+            raise RuntimeError('Save parity timing requires Concord')
+        from parity_overlap import ParityTiming
+        parity_timing = ParityTiming(save_module, emit)
+
     def save(state, checkpoint_name, *args, **kwargs):
         # Parameter position follows the real function: third argument is write_to_disk.
         write = kwargs.get('write_to_disk', args[0] if args else True)
         profiling = os.environ.get('EC_BENCH_CPU_PROFILE') == '1' and scheme in ('basic_ec', 'eccheck', 'concord')
         before = native_cpu_snapshot(scheme) if profiling else {}
-        start = time.perf_counter()
+        stamp = process_clock.snapshot()
+        if parity_timing is not None:
+            parity_timing.current.iteration = int(state['iteration'])
         result = original_save(state, checkpoint_name, *args, **kwargs)
-        emit('save_service', iteration=int(state['iteration']), start=start,
-             duration=time.perf_counter() - start, write_to_disk=bool(write))
+        end = process_clock.snapshot()
+        emit('save_service', iteration=int(state['iteration']),
+             **process_clock.fields(stamp, end), write_to_disk=bool(write))
         if profiling:
             after = native_cpu_snapshot(scheme)
             if not after:
@@ -172,10 +223,12 @@ def main():
 
     @functools.wraps(original_frontend)
     def frontend(iteration, *args, **kwargs):
-        start = time.perf_counter()
+        audit_cpu_budget()
+        stamp = process_clock.snapshot()
         result = original_frontend(iteration, *args, **kwargs)
-        emit('save_frontend', iteration=int(iteration), start=start,
-             duration=time.perf_counter() - start,
+        end = process_clock.snapshot()
+        audit_cpu_budget()
+        emit('save_frontend', iteration=int(iteration), **process_clock.fields(stamp, end),
              asynchronous=bool(get_args().async_save))
         return result
 
@@ -186,8 +239,15 @@ def main():
              recovery_repeat=int(os.environ.get('EC_BENCH_HW_REPEAT', '0')),
              cpu_profile=os.environ.get('EC_BENCH_CPU_PROFILE') == '1',
              memory_profile=os.environ.get('EC_BENCH_MEMORY_PROFILE') == '1',
+             process_cpu_profile=process_clock.enabled,
+             save_async_parity=parity_timing is not None,
+             isolated_recovery_cpu=isolated_recovery,
+             cpu_budget_per_rank=int(os.environ.get('EC_BENCH_CPUS_PER_RANK', '16')),
+             coding_workers=16,
              cpu_affinity=sorted(os.sched_getaffinity(0)))
         runpy.run_path(str(ROOT / 'pretrain_gpt.py'), run_name='__main__')
+        if parity_timing is not None:
+            save_module.wait_for_concord_parity_flush()
         if get_args().async_save and get_args().use_gemini_replicas:
             from megatron.core.dist_checkpointing.strategies.gemini_replicas_manager import GeminiReplicasManager
             emit('send_gate', **GeminiReplicasManager().get_native_module().get_send_pause_stats())

@@ -195,10 +195,10 @@ cases clean only their own verified checkpoint directory as described above.
 
 | Rank / profile suffix | Instance ID | Public IP | eth0 private IP |
 | --- | --- | --- | --- |
-| 0 | i-bp1gb65hbmh95i3hglm3 | 120.26.174.7 | 172.29.145.32 |
+| 0 | i-bp1gb65hbmh95i3hglm3 | 121.196.161.218 | 172.29.145.32 |
 | 1 | i-bp1gb65hbmh95i3hglm4 | 8.136.228.179 | 172.29.145.34 |
 | 2 | i-bp1gb65hbmh95i3hglm5 | 121.41.193.23 | 172.29.145.29 |
-| 3 | i-bp1gb65hbmh95i3hglm6 | 218.244.144.71 | 172.29.145.28 |
+| 3 | i-bp1gb65hbmh95i3hglm6 | 121.41.211.220 | 172.29.145.28 |
 
 SFTP profiles `aliyun-l20-0` through `aliyun-l20-3` point to the managed isolated
 repository in `cluster.json`. The default `hucc` profile is preserved.
@@ -225,3 +225,166 @@ measurements use iterations2–3, excluding file writing. Historical HW results
 are retained separately and do not validate or measure the optimized HW path.
 See `logs/aliyun-l20/CONCORD_SAVE_OPTIMIZATION.json` and the appended comparison
 in `RESULTS.md` for exact values and source/log provenance.
+
+## Gemini2 20B whole-process CPU measurement
+
+Prepare this single case in Windows PowerShell from the repository root:
+
+```powershell
+# Only generate and validate the plan; no SSH or GPU work.
+./pre-tests/gpt2/aliyun_l20/run_gemini2_20b_cpu.ps1 -Action Plan
+# SFTP the source snapshot and build only Gemini native code on the four hosts.
+./pre-tests/gpt2/aliyun_l20/run_gemini2_20b_cpu.ps1 -Action Prepare
+# Start the one prepared synchronous experiment on the already running hosts.
+./pre-tests/gpt2/aliyun_l20/run_gemini2_20b_cpu.ps1 -Action Run
+```
+
+The case uses the 20B preset (64 layers, hidden size 5120, 40 heads), TP8/PP4/DP1,
+32 L20 GPUs, sequence length 1024, vocabulary 50257 (padded to 51200), micro-batch
+4, global batch 32 and BF16. Gemini has two replicas. There is no HW recovery or
+asynchronous checkpointing. Five training iterations provide one warmup, two
+measured cycles (2-3), one file-writing cycle (4), and an excluded tail (5).
+Each measured checkpoint includes the full replica transfer, with file writing
+disabled. Only this experiment's checkpoint directory is removed after the one
+written generation is verified. `Prepare` builds/uploads; `Run` uses that source.
+
+`--profile-process-cpu` captures `time.process_time()` at each train, checkpoint
+frontend, scheme-save, and iteration boundary. It includes all Python/native
+threads in each training process, including communication and waiting/spinning
+CPU cost. It excludes torchrun, the separate memory sampler, unrelated host
+processes and child processes (the experiment uses `num-workers=0`). No additional
+training barriers or CUDA synchronizations are introduced. The full cycle starts
+at one `train_step` entry and ends at the next entry, including the checkpoint and
+logging between them. CPU used after the checkpoint callback returns is retained
+in the cycle/other category rather than silently discarded.
+
+Per-node utilization is `100 * sum(rank CPU seconds) / sum(rank assigned logical
+CPUs * rank-local phase wall seconds)`, averaged over measured cycles by CPU-time
+capacity. Rank CPU sets must be disjoint. With eight ranks, 16 logical CPUs per
+rank and equal phase durations T, this is `100 * sum(CPU seconds) / (128 * T)`.
+Report both CPU core-seconds and the normalized percentage; 100% means all 128
+assigned logical CPUs are busy, not all physical cores' theoretical throughput.
+Rank-local boundary skew is exposed through minimum/maximum phase durations.
+This metric includes idle gaps and differs from active coding-worker utilization.
+
+Local outputs under `logs/aliyun-l20/<run-id>/`:
+
+- `INDEX.md`, `index.json`, `index.csv`: experiment navigation and aggregate CPU results.
+- `20b/repeat-01/gemini/sync/summary.json`: per-node and cluster train/checkpoint/cycle
+  CPU utilization, CPU core-seconds, average busy logical CPUs and per-cycle values.
+- `20b/repeat-01/gemini/sync/process-cpu.csv`: rank/phase boundaries and raw CPU seconds.
+- `20b/repeat-01/gemini/sync/node-*/metrics/rank-*.jsonl`: original boundary counters.
+- `20b/repeat-01/gemini/sync/node-*-ssh.log`: logs updated locally during execution;
+  detailed metrics are downloaded when the case finishes or fails.
+
+`checkpoint` is the complete `save_checkpoint_and_time` frontend; the nested
+`checkpoint_service` is diagnostic and must not be added to it. For sync mode,
+`train + checkpoint + other = cycle` in CPU seconds per rank. Percentages have
+different wall-time denominators and must not be added. These are prepared
+measurement definitions, not results from an experiment already executed.
+
+## 20B aggregate checkpoint/recovery CPU cost and reduced CPU budget
+
+`compare_cpu_cost.py` prepares four cases: Gemini2 and Concord, each with 128 and
+64 logical CPUs per node (64 and 32 physical cores with SMT). All cases use the
+same 20B dimensions, batch settings, 32 GPUs and synchronous saving. Each case
+writes one checkpoint, then runs five single-node HW1 in-process recovery cycles.
+Save samples use iterations 2-3; recovery samples use cycles 2-5. The first
+recovery's setup/preload cost is excluded and the original first-cycle counters
+remain in the logs. No HW2 is requested.
+
+```powershell
+# Review plans and an initially pending result index; no remote operations.
+python pre-tests/gpt2/aliyun_l20/compare_cpu_cost.py plan --run-id gemini-concord-20b-cpu-20261119
+# Synchronize/build only Gemini and Concord, then run all four cases sequentially.
+python pre-tests/gpt2/aliyun_l20/compare_cpu_cost.py prepare --run-id gemini-concord-20b-cpu-20261119
+python pre-tests/gpt2/aliyun_l20/compare_cpu_cost.py run --run-id gemini-concord-20b-cpu-20261119
+# Rebuild the local comparison after collecting logs.
+python pre-tests/gpt2/aliyun_l20/compare_cpu_cost.py report --run-id gemini-concord-20b-cpu-20261119
+```
+
+The main CPU-cost numbers are **CPU seconds summed across all ranks on all four
+nodes per completed checkpoint/recovery**, not CPU allocation multiplied by wall
+time. Per-node totals and utilization remain available. The comparison reports
+CPU cost relative to Gemini2 at the same budget and wall-time/cycle slowdown
+relative to each scheme's 128-CPU run. These ratios are populated only from
+completed, validated results. `--budgets 128 64 32` optionally adds the smaller
+32-logical-CPU/node budget; the default uses 128 and 64 only.
+
+The smaller budget is enforced by disjoint per-rank CPU affinity, with complete
+physical-core/SMT pairs. Native coding worker counts stay at 16 to isolate the
+effect of CPU capacity; the worker placement list repeats IDs inside the reduced
+rank CPU set. Rank main/network/runtime threads inherit the same smaller set.
+Audits outside timed train/checkpoint boundaries reject threads whose affinity
+escapes that set. Such failures invalidate a budget experiment rather than
+silently reporting a nominal CPU limit. This is affinity confinement, not a
+cgroup quota or a separate experiment that tunes worker counts.
+
+The opt-in `--isolated-recovery-cpu` mode measures full recovery without training
+overlap. It requires `--save-hw --profile-process-cpu --variants sync`. Concord
+does not request async-forward/async-parity in this mode. After recovery returns,
+the benchmark drains any remaining data/parity work, finishes deferred optimizer
+restoration, synchronizes CUDA and fences all ranks before taking the CPU end
+snapshot. Gemini's existing HW1 path completes both failed data and missing
+replica transfers before returning. Both schemes use a pre-recovery CUDA/rank
+fence and a final completion fence inside the full recovery measurement. Training
+starts after the isolated CPU snapshot. GPU H2D and completion wait CPU costs
+remain included. The later `hw_cycle` still measures recovery plus the next
+training step and is retained as a separate diagnostic.
+
+This mode provides CPU attribution and a CPU-budget comparison; its serialized
+recovery wall time must not be presented as Concord's overlapped recovery-to-train
+latency. Existing async recovery behavior is unchanged when the option is absent.
+The experiment remains in-process state-loss simulation, not real node restart.
+
+Under `logs/aliyun-l20/<run-id>/`, `INDEX.md`, `comparison.csv` and `comparison.json`
+link the four cases. The cases live in sibling `<run-id>-cpu128/` and
+`<run-id>-cpu64/` directories, with per-case live SSH logs and raw metrics. Their
+`summary.json` adds `recovery_process_cpu`; `recovery-process-cpu.csv` retains
+rank-by-rank full-recovery phase counters. The `checkpoint_service` value remains
+nested in `checkpoint` and is never added again.
+
+The CPU-attribution runs set `CKPT_RECOVERY_PREFER_HUGEPAGES=1`: raw recovery
+reads allocate directly into hugepage-backed storage, and Gemini recovery receive
+workspaces honor that preference. The default allocation policy is unchanged
+when the option is absent. This avoids staging whole models through ordinary
+pinned read buffers; the initial 20B Gemini attempt failed registering those
+large RDMA buffers. Both CPU-budget runs use the same allocation policy. Native
+registration errors now include buffer size and errno for diagnosis.
+
+### Previous-save P2 overlap with the next training iteration
+
+Use `--schemes concord --variants sync --save-async-parity` to select the
+foreground save entry point with independent background P2 transfer. This adds
+`--concord-async-parity`, never whole-checkpoint `--async-save`; it cannot be
+combined with another scheme, variant or HW recovery. Other experiments retain
+their existing synchronous P2 behavior.
+
+`entry.py` observes descriptor generation and checkpoint iteration, and the native
+module timestamps the last send/receive completion with `CLOCK_MONOTONIC`, before
+Python reacquires the GIL. It adds no barrier, CUDA synchronization or network
+operation. Per-rank JSONL records training start/end, generation, P2 start/end,
+and write eligibility. Final P2 work is drained before the completed event.
+
+The ratio is `100 * (previous checkpoint P2 completion - train start) / train_step
+duration`, using only that rank's clock. It stays negative for completion before
+training and may exceed 100% when P2 extends beyond training. Reports expose
+overlap and tail separately. With 5 iterations and warmup 1, steady overlap uses
+training iterations 3 and 4; checkpoint 4 is the only file-writing generation,
+so training iteration 5 is excluded. Foreground save duration excludes background
+P2 and must not be called complete checkpoint service time.
+
+```powershell
+python pre-tests/gpt2/aliyun_l20/cluster.py run `
+  --run-id concord-save-parity-overlap-YYYYMMDD `
+  --models 10b 14b 20b --schemes concord --variants sync --repeats 1 `
+  --train-iters 5 --warmup 1 --save-async-parity --cpus-per-rank 16
+python pre-tests/gpt2/aliyun_l20/report_parity_overlap.py `
+  logs/aliyun-l20/concord-save-parity-overlap-YYYYMMDD
+```
+
+Prepare/build and hugepage reservation still precede the run. The publisher
+writes `PARITY_OVERLAP.md` and per-rank `parity-overlap.csv/json`, linked from the
+run index. Approximate Beijing timestamps are for navigation; monotonic clocks
+are used for all interval arithmetic. The validated L20 defaults are BF16/GBS32,
+distinct from the historical A800/FP16/GBS16 logs.

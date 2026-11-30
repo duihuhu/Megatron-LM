@@ -18,6 +18,7 @@ CHECKPOINT_ROOT = '/dev/shm/tfm-aliyun-l20'
 
 
 def add_training_arguments(parser):
+    parser.add_argument('--platform', choices=['aliyun-l20', 'aws-p4d'], default='aliyun-l20')
     for option in ('layers', 'hidden', 'heads', 'tensor-parallel'):
         parser.add_argument('--' + option, type=int, help='Override the model preset')
     parser.add_argument('--pipeline-parallel', type=int, default=4)
@@ -29,14 +30,22 @@ def add_training_arguments(parser):
     parser.add_argument('--channels', type=int, default=2, help='Gemini channels per peer')
     parser.add_argument('--cpu-bind', action=argparse.BooleanOptionalAction, default=True,
                         help='Use para_a800 CPU placement: 8 physical cores and their SMT siblings per GPU')
+    parser.add_argument('--cpus-per-rank', type=int, choices=[4, 8, 12, 16], default=16,
+                        help='Logical CPUs per rank; 8 ranks gives 32/64/96/128 logical CPUs per node')
     parser.add_argument('--profile-resources', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--profile-process-cpu', action='store_true',
+                        help='Measure all-thread rank CPU time for train, checkpoint and cycle; requires CPU binding')
     parser.add_argument('--memory-sample-interval', type=float, default=.2)
     parser.add_argument('--keep-checkpoints', action='store_true',
                         help='Keep the single written generation after verification (default: remove this case only)')
     parser.add_argument('--save-hw', action='store_true', help='Follow saves with in-process HW cycles in the same job')
     parser.add_argument('--recovery-repeat', type=int, default=5)
+    parser.add_argument('--isolated-recovery-cpu', action='store_true',
+                        help='Finish full recovery and redundancy repair before training; requires save-HW and process CPU profiling')
     parser.add_argument('--communication-priority', action='store_true',
                         help='Opt in to whole-save PP send gating (Gemini/Concord async only)')
+    parser.add_argument('--save-async-parity', action='store_true',
+                        help='Concord saving: foreground encoding with background P2, plus overlap timestamps')
 
 
 def model_config(args, model):
@@ -103,11 +112,14 @@ def experiment_cases(args):
 
 def node_arguments(args, case, node, master, port, repo):
     model = model_config(args, case.model)
+    if getattr(args, 'save_async_parity', False) and (case.scheme != 'concord' or case.variant != 'sync' or args.save_hw):
+        raise ValueError('--save-async-parity requires Concord, variant sync (foreground save), and no HW recovery')
     result = ['python3', repo + '/pre-tests/gpt2/aliyun_l20/node.py',
               '--run-id', args.run_id, '--model', case.model, '--repeat', str(case.repeat),
               '--scheme', case.scheme, '--variant', case.variant, '--node-rank', str(node['rank']),
               '--master', master, '--master-port', str(port), '--gpus', str(args.gpus),
-              '--train-iters', str(args.train_iters), '--channels', str(args.channels)]
+              '--train-iters', str(args.train_iters), '--channels', str(args.channels),
+              '--cpus-per-rank', str(args.cpus_per_rank), '--platform', args.platform]
     for name in ('layers', 'hidden', 'heads', 'tensor_parallel', 'pipeline_parallel',
                  'seq_length', 'vocab_size', 'micro_batch', 'global_batch', 'precision'):
         result += ['--' + name.replace('_', '-'), str(model[name])]
@@ -117,11 +129,17 @@ def node_arguments(args, case, node, master, port, repo):
         result.append('--no-cpu-bind')
     if not args.profile_resources:
         result.append('--no-profile-resources')
+    if args.profile_process_cpu:
+        result.append('--profile-process-cpu')
+    if getattr(args, 'save_async_parity', False):
+        result.append('--save-async-parity')
     result += ['--memory-sample-interval', str(args.memory_sample_interval)]
     if args.keep_checkpoints:
         result.append('--keep-checkpoints')
     if args.save_hw and case.variant != 'baseline':
         result += ['--save-hw', '--recovery-repeat', str(args.recovery_repeat)]
+        if args.isolated_recovery_cpu:
+            result.append('--isolated-recovery-cpu')
     return result
 
 
@@ -147,7 +165,8 @@ def training_command(args, repo, checkpoint, python):
                '--tokenizer-type', 'GPT2BPETokenizer', '--mock-data',
                '--vocab-file', str(Path(repo) / 'pre-tests/gpt2/data/gpt2-vocab.json'),
                '--merge-file', str(Path(repo) / 'pre-tests/gpt2/data/gpt2-merges.txt'),
-               '--num-workers', '0', '--eval-iters', '0', '--log-interval', '1',
+               '--num-workers', '2' if args.platform == 'aws-p4d' else '0',
+               '--eval-iters', '0', '--log-interval', '1',
                '--distributed-backend', 'nccl', '--distributed-timeout-minutes', '5', '--logging-level', '20']
     if model['tensor_parallel'] > 1:
         command.append('--sequence-parallel')
@@ -168,8 +187,15 @@ def training_command(args, repo, checkpoint, python):
     }
     command += schemes[args.scheme] + ['--use-rdma', '--ckpt-format', 'torch',
                '--save', str(checkpoint), '--save-interval', '1', '--ec-checkpoint-write-only-penultimate-iter']
+    if args.scheme == 'concord' and args.platform == 'aws-p4d':
+        # Match Desktop concord_matrix_sl1024_gbs16_20260825 saving.
+        command.append('--concord-layer-exchange-encode')
     if args.scheme != 'gemini':
         command.append('--save-embeddings-separately')
+    if getattr(args, 'save_async_parity', False):
+        if args.scheme != 'concord' or args.variant != 'sync' or args.save_hw:
+            raise ValueError('Independent async parity requires foreground Concord saving without recovery')
+        command.append('--concord-async-parity')
     if args.variant == 'async':
         command.append('--async-save')
         if args.communication_priority:
@@ -177,23 +203,27 @@ def training_command(args, repo, checkpoint, python):
                 raise ValueError('Communication priority applies only to Gemini/Concord async saves')
             command.append('--async-save-communication-priority')
     if args.save_hw:
-        if args.scheme not in EC_SCHEMES or args.recovery_repeat < 2:
-            raise ValueError('Combined save/HW requires an EC scheme and at least two recovery cycles')
+        if args.scheme not in SCHEMES or args.recovery_repeat < 2:
+            raise ValueError('Combined save/HW requires a supported scheme and at least two recovery cycles')
         command += ['--load', str(checkpoint), '--ft-inprocess-recovery-benchmark',
                     '--rerun-mode', 'disabled', '--ft-inprocess-recovery-repeat', str(args.recovery_repeat),
                     '--ft-inprocess-recovery-failed-ranks', ','.join(map(str, range(args.gpus))),
                     '--ft-inprocess-recovery-after-train-iter', str(args.train_iters),
                     '--ft-inprocess-recovery-exit-after-forward']
         if args.scheme == 'concord':
-            command += ['--concord-async-recovery-forward', '--concord-recovery-async-parity',
-                        '--concord-recovery-safe-point', 'optimizer_step', '--concord-recovery-only-teardown']
+            if args.isolated_recovery_cpu:
+                command += ['--concord-hw-early-optimizer', '--concord-recovery-safe-point', 'load',
+                            '--concord-recovery-only-teardown']
+            else:
+                command += ['--concord-async-recovery-forward', '--concord-recovery-async-parity',
+                            '--concord-recovery-safe-point', 'optimizer_step', '--concord-recovery-only-teardown']
         elif args.scheme == 'eccheck':
             command += ['--eccheck-recovery-cluster', '0']
     return command
 
 
-def cpu_bindings(topology, allowed, gpus):
-    """Match the validated 2-NUMA, 8-GPU host without hardcoding CPU numbers."""
+def cpu_bindings(topology, allowed, gpus, logical_cpus_per_rank=16):
+    """Match the validated 2-NUMA, 8-GPU hosts without hardcoding CPU numbers."""
     groups = {}
     for line in topology.splitlines():
         if not line.strip() or line.startswith('#'):
@@ -203,13 +233,23 @@ def cpu_bindings(topology, allowed, gpus):
             groups.setdefault((node, socket, core), []).append(cpu)
     nodes = sorted({key[0] for key in groups})
     if len(nodes) != 2:
-        raise ValueError('CPU binding expects the validated two-NUMA Aliyun hosts; inspect topology or use --no-cpu-bind')
+        raise ValueError('CPU binding expects two NUMA nodes; inspect topology or use --no-cpu-bind')
+    if logical_cpus_per_rank not in (4, 8, 12, 16):
+        raise ValueError('Logical CPU budget per rank must be 4, 8, 12 or 16')
+    cores_per_rank = logical_cpus_per_rank // 2
     result = []
     for gpu in range(gpus):
         keys = sorted(key for key in groups if key[0] == nodes[gpu // 4])
-        selected = keys[(gpu % 4) * 8:(gpu % 4 + 1) * 8]
+        selected = keys[(gpu % 4) * cores_per_rank:(gpu % 4 + 1) * cores_per_rank]
         cpus = sorted(cpu for key in selected for cpu in groups[key])
-        if len(selected) != 8 or len(cpus) != 16:
-            raise ValueError('Each GPU needs eight physical cores with two SMT threads each; inspect allowed CPUs')
+        if len(selected) != cores_per_rank or len(cpus) != logical_cpus_per_rank:
+            raise ValueError('Each GPU needs its requested physical cores with two SMT threads each; inspect allowed CPUs')
         result.append(cpus)
     return result
+
+
+def coding_worker_cpus(cpus, workers=16):
+    """Keep fixed native worker counts inside a smaller, repeated CPU placement."""
+    if not cpus:
+        raise ValueError('Cannot bind coding workers to an empty CPU set')
+    return [cpus[index % len(cpus)] for index in range(workers)]

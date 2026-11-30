@@ -7,6 +7,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from resources import summarize_memory, summarize_hardware
+from process_cpu import summarize_process_cpu, summarize_recovery_cpu
+from parity_overlap import summarize_overlap
 
 
 def summarize(directory, warmup, train_iters, global_batch, seq_length, world_size, *, save_stage_only=False):
@@ -87,6 +89,11 @@ def summarize(directory, warmup, train_iters, global_batch, seq_length, world_si
         summary['samples_per_second'] = global_batch / summary['cycle_s']['mean']
         summary['tokens_per_second'] = summary['samples_per_second'] * seq_length
         summary['ranks'] = world_size
+        if any(r.get('save_async_parity', False) for records in by_rank.values()
+               for r in records if r['event'] == 'configuration'):
+            summary['parity_overlap'] = summarize_overlap(by_rank, warmup, train_iters)
+            summary['save_service_scope'] = 'foreground save only; background P2 excluded; see parity_overlap'
+            result['save_service'] = 'foreground save; separate background P2 completion timestamps in parity_overlap'
         cpu_required = any(r.get('cpu_profile', False) for records in by_rank.values() for r in records
                            if r['event'] == 'configuration')
         cpu_by_iteration = {}
@@ -117,10 +124,12 @@ def summarize(directory, warmup, train_iters, global_batch, seq_length, world_si
                 cpu_summary[role + '_average_cores_per_active_pool'] = cpu / wall if wall else None
                 cpu_summary[role + '_pool_utilization_pct'] = 100 * cpu / (16 * wall) if wall else None
         summary['encoding_cpu'] = cpu_summary
+        summary['process_cpu'] = summarize_process_cpu(phase, rank_locations, eligible, variant)
         memory_required = any(r.get('memory_profile', False) for records in by_rank.values() for r in records
                               if r['event'] == 'configuration')
         summary['host_memory'] = summarize_memory(phase, rank_locations)
         summary['hardware_recovery'] = None if save_stage_only else summarize_hardware(phase, rank_locations)
+        summary['recovery_process_cpu'] = None if save_stage_only else summarize_recovery_cpu(phase, rank_locations)
         if memory_required and not summary['host_memory']['nodes']:
             raise RuntimeError('Missing memory samples for a resource-profiled run')
         result['variants'][variant] = summary

@@ -32,6 +32,21 @@ class TestAliyunLaunch(unittest.TestCase):
         args.gpus = args.gpus or 8
         return args
 
+    def test_gemini2_process_cpu_plan_is_sync_and_reaches_every_node(self):
+        args = self.args('--models', '20b', '--schemes', 'gemini', '--variants', 'sync',
+                         '--train-iters', '5', '--warmup', '1', '--profile-process-cpu')
+        cloud = json.loads((HERE / 'cluster.json').read_text())
+        plan = cluster.build_plan(cloud, args)
+        self.assertEqual(len(plan['cases']), 1)
+        for argv in plan['cases'][0]['nodes']:
+            parsed = node.make_parser().parse_args(argv[2:])
+            self.assertTrue(parsed.profile_process_cpu)
+            self.assertTrue(parsed.cpu_bind)
+            command = config.training_command(parsed, '/workspace/test', '/dev/shm/test', 'python3')
+            self.assertEqual(command[command.index('--gemini-replicas-num') + 1], '2')
+            self.assertNotIn('--async-save', command)
+            self.assertNotIn('--ft-inprocess-recovery-benchmark', command)
+
     def test_presets_match_all_three_para_a800_schemes(self):
         for model in ('10b', '14b', '20b'):
             for scheme in config.EC_SCHEMES:

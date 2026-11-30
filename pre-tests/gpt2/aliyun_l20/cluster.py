@@ -16,6 +16,7 @@ import time
 
 from report import summarize
 from run_index import write_index
+from runtime_platform import log_root
 from benchmark_config import (MODELS, SCHEMES, EC_SCHEMES, LOG_ROOT,
                               add_training_arguments, experiment_cases, model_config,
                               node_arguments, validate_vocabulary)
@@ -37,7 +38,12 @@ def ssh_options(config):
 
 def remote(config, node, argv, **kwargs):
     return subprocess.run(['ssh', *ssh_options(config),
-                           f"{config['user']}@{node['public_ip']}", shlex.join(argv)], check=True, **kwargs)
+                           f"{config['user']}@{node['public_ip']}", shlex.join(remote_argv(config, argv))], check=True, **kwargs)
+
+
+def remote_argv(config, argv):
+    values = config.get('remote_env', {})
+    return ['env', *(key + '=' + value for key, value in values.items()), *argv] if values else argv
 
 
 def sftp(config, node, lines, cache, label):
@@ -113,9 +119,16 @@ def prepare(config, cache, schemes=EC_SCHEMES):
                     'eccheck': 'python3 setup_simple.py build_ext --inplace',
                     'concord': 'python3 setup_simple_concord.py build_ext --inplace',
                     'gemini': 'bash build_gemini_replicas.sh'}
-        build = ['bash', '-lc', 'make -C ' + shlex.quote(repo + '/megatron/core/datasets')
+        fabric = '1' if config.get('platform') == 'aws-p4d' else '0'
+        dataset = 'make -C ' + shlex.quote(repo + '/megatron/core/datasets')
+        if fabric == '1':
+            # A DLAMI venv can have a different Python ABI from /usr/bin/python3-config.
+            dataset = 'python3 -c ' + shlex.quote(
+                'import subprocess,sysconfig; subprocess.check_call(["make","-C",'
+                + repr(repo + '/megatron/core/datasets') + ',"LIBEXT="+sysconfig.get_config_var("EXT_SUFFIX")])')
+        build = ['bash', '-c' if fabric == '1' else '-lc', dataset
                  + ' && cd ' + shlex.quote(repo + '/megatron/core/dist_checkpointing/strategies')
-                 + ''.join(' && CKPT_WITH_LIBFABRIC=0 ' + builders[scheme] for scheme in schemes)]
+                 + ''.join(' && CKPT_WITH_LIBFABRIC=' + fabric + ' ' + builders[scheme] for scheme in schemes)]
         with (cache / f"build-node-{node['rank']}.log").open('w') as log:
             remote(config, node, build, stdout=log, stderr=subprocess.STDOUT)
         print(f"node {node['rank']}: {', '.join(schemes)} native builds completed", flush=True)
@@ -131,20 +144,27 @@ def build_plan(config, args):
         raise ValueError('No experiment cases selected')
     if args.master_port < 1024 or args.master_port + (len(cases) - 1) * 100 + 8000 > 65535:
         raise ValueError('Master/checkpoint port range is outside 1024..65535')
+    def command(case, node, port):
+        argv = node_arguments(args, case, node, config['nodes'][0]['private_ip'], port, config['remote_repo'])
+        argv[0] = config.get('remote_python', argv[0])
+        return remote_argv(config, argv)
     return {'run_id': args.run_id, 'cluster': config,
+            'cpu_budget_logical_per_node': args.cpus_per_rank * args.gpus,
+            'isolated_recovery_cpu': args.isolated_recovery_cpu,
             'model_configurations': {model: model_config(args, model) for model in args.models},
-            'cases': [{**case.record(), 'nodes': [node_arguments(
-                args, case, node, config['nodes'][0]['private_ip'],
-                args.master_port + index * 100, config['remote_repo']) for node in config['nodes']]}
+            'cases': [{**case.record(), 'nodes': [command(case, node, args.master_port + index * 100)
+                                                for node in config['nodes']]}
                       for index, case in enumerate(cases)]}
 
 
 def run(config, args, cache, plan):
-    run_directory = ROOT / LOG_ROOT / args.run_id
+    logs = log_root(args.platform)
+    run_directory = ROOT / logs / args.run_id
     run_directory.mkdir(parents=True, exist_ok=False)
     (run_directory / 'configuration.json').write_text(json.dumps({
         'cluster': config, 'arguments': vars(args), 'plan': plan, 'checkpoint_location': '/dev/shm (tmpfs)',
-        'transport': 'verbs/eRDMA, checkpoint host buffers; NCCL GPU Direct disabled uniformly',
+        'transport': ('EFA/libfabric host checkpoint buffers; NCCL AWS OFI plugin with GPUDirect'
+                      if args.platform == 'aws-p4d' else 'verbs/eRDMA, checkpoint host buffers; NCCL GPU Direct disabled uniformly'),
     }, indent=2, default=str) + '\n')
     status = {'status': 'starting', 'run_id': args.run_id, 'phases': {}}
 
@@ -195,7 +215,7 @@ def run(config, args, cache, plan):
             update('failed_' + label)
             # Signal only this new benchmark run, never arbitrary GPU processes.
             for node in config['nodes']:
-                stop_file = f"{config['remote_repo']}/{LOG_ROOT}/{args.run_id}/{label}/node-{node['rank']}/STOP"
+                stop_file = f"{config['remote_repo']}/{logs}/{args.run_id}/{label}/node-{node['rank']}/STOP"
                 try:
                     remote(config, node, ['touch', stop_file], timeout=20,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -211,7 +231,7 @@ def run(config, args, cache, plan):
             for stream in streams:
                 stream.close()
             for node in config['nodes']:
-                source = f"{config['remote_repo']}/{LOG_ROOT}/{args.run_id}/{label}/node-{node['rank']}"
+                source = f"{config['remote_repo']}/{logs}/{args.run_id}/{label}/node-{node['rank']}"
                 try:
                     sftp(config, node, [f'get -r "{source}" "{phase.as_posix()}/"'], cache, 'download-case')
                 except subprocess.CalledProcessError as error:
@@ -279,6 +299,10 @@ def main():
         parser.error('Repeat count must be positive')
     if not math.isfinite(args.memory_sample_interval) or args.memory_sample_interval < .05:
         parser.error('Memory sample interval must be at least 0.05 seconds')
+    if args.profile_process_cpu and not args.cpu_bind:
+        parser.error('--profile-process-cpu requires --cpu-bind for disjoint CPU normalization')
+    if args.isolated_recovery_cpu and (not args.save_hw or not args.profile_process_cpu or args.variants != ['sync']):
+        parser.error('--isolated-recovery-cpu requires --save-hw --profile-process-cpu --variants sync')
     for name in ('models', 'schemes', 'variants'):
         if len(getattr(args, name)) != len(set(getattr(args, name))):
             parser.error('Duplicate entries in --' + name)

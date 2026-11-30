@@ -16,6 +16,7 @@ from benchmark_config import (MODELS, SCHEMES, Case, CHECKPOINT_ROOT, LOG_ROOT,
                               add_training_arguments, cpu_bindings, model_config,
                               training_command, validate_vocabulary)
 from resources import MemorySampler
+from runtime_platform import log_root, checkpoint_root, configure_aws
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -51,6 +52,10 @@ def main():
         parser.error('Need at least four iterations and 1, 2, 4 or 8 GPUs per host')
     if args.repeat < 1 or ((args.variant == 'baseline') != (args.scheme == 'baseline')):
         parser.error('Invalid repeat or baseline scheme/variant pairing')
+    if args.profile_process_cpu and not args.cpu_bind:
+        parser.error('--profile-process-cpu requires --cpu-bind for disjoint CPU normalization')
+    if args.isolated_recovery_cpu and (not args.save_hw or not args.profile_process_cpu or args.variant != 'sync'):
+        parser.error('--isolated-recovery-cpu requires synchronous --save-hw --profile-process-cpu')
     if not math.isfinite(args.memory_sample_interval) or args.memory_sample_interval < .05:
         parser.error('Memory sample interval must be at least 0.05 seconds')
     try:
@@ -58,9 +63,9 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     case = Case(args.model, args.repeat, args.scheme, args.variant)
-    directory = ROOT / LOG_ROOT / args.run_id / case.relative_path / f'node-{args.node_rank}'
+    directory = ROOT / log_root(args.platform) / args.run_id / case.relative_path / f'node-{args.node_rank}'
     directory.mkdir(parents=True, exist_ok=False)
-    checkpoint = Path(CHECKPOINT_ROOT) / args.run_id / case.relative_path
+    checkpoint = Path(checkpoint_root(args.platform)) / args.run_id / case.relative_path
     if checkpoint.exists():
         raise RuntimeError(f'Refusing to reuse checkpoint directory {checkpoint}')
     state = {'status': 'starting', **case.record(), 'model_configuration': model, 'node_rank': args.node_rank,
@@ -76,7 +81,11 @@ def main():
                 'EC_BENCH_METRICS': str(directory / 'metrics'), 'EC_BENCH_SCHEME': args.scheme,
                 'EC_BENCH_CPU_PROFILE': '1' if args.profile_resources and args.scheme in ('basic_ec', 'eccheck', 'concord') else '0',
                 'EC_BENCH_MEMORY_PROFILE': '1' if args.profile_resources else '0',
+                'EC_BENCH_PROCESS_CPU_PROFILE': '1' if args.profile_process_cpu else '0',
+                'EC_BENCH_ISOLATED_RECOVERY_CPU': '1' if args.isolated_recovery_cpu else '0',
+                'EC_BENCH_CPUS_PER_RANK': str(args.cpus_per_rank),
                 'EC_BENCH_SAVE_HW': '1' if args.save_hw else '0',
+                'EC_BENCH_SAVE_ASYNC_PARITY': '1' if args.save_async_parity else '0',
                 'EC_BENCH_HW_REPEAT': str(args.recovery_repeat),
                 'MEGATRON_HUGEPAGE_LOG': '1',
                 'NCCL_SOCKET_IFNAME': 'eth0', 'GLOO_SOCKET_IFNAME': 'eth0',
@@ -89,6 +98,8 @@ def main():
                 'GEMINI_REPLICAS_BASE_PORT': str(args.master_port + 1000),
                 'GEMINI_REPLICAS_RECOVERY_BASE_PORT': str(args.master_port + 4000),
                 'GEMINI_SAVE_PREFER_TORCH_PINNED': '1', 'GEMINI_PIPELINE_SEGMENTS': '4'})
+    if args.isolated_recovery_cpu:
+        env['CKPT_RECOVERY_PREFER_HUGEPAGES'] = '1'
     for prefix in ('BASIC_EC', 'ECCHECK', 'CONCORD'):
         env[prefix + '_INTERFACE'] = 'eth0'
         env[prefix + '_BASE_PORT'] = str(args.master_port + 1000)
@@ -102,16 +113,19 @@ def main():
         nic = 'eth0' if gpu < (4 if args.gpus == 8 else max(1, args.gpus // 2)) else 'eth1'
         for prefix in ('GEMINI_REPLICAS', 'BASIC_EC', 'ECCHECK', 'CONCORD'):
             env[f'{prefix}_LOCAL_RANK_NIC_{gpu}'] = nic
+    if args.platform == 'aws-p4d':
+        env = configure_aws(env, args.master)
     if args.cpu_bind:
         topology = subprocess.check_output(['lscpu', '--parse=CPU,CORE,SOCKET,NODE'], text=True)
-        env['EC_BENCH_CPU_BINDINGS'] = json.dumps(cpu_bindings(topology, os.sched_getaffinity(0), args.gpus))
+        env['EC_BENCH_CPU_BINDINGS'] = json.dumps(cpu_bindings(
+            topology, os.sched_getaffinity(0), args.gpus, args.cpus_per_rank))
     # GPT2BPETokenizer uses the vocabulary file, rather than --vocab-size, as its
     # source of truth. Check both so a command cannot silently use another size.
     validate_vocabulary(ROOT / 'pre-tests/gpt2/data/gpt2-vocab.json', args.vocab_size)
     command = training_command(args, ROOT, checkpoint, sys.executable)
     atomic_json(directory / 'command.json', {'argv': command, 'environment': {
         key: value for key, value in env.items() if key.startswith(
-            ('GEMINI_', 'NCCL_', 'CKPT_', 'EC_BENCH_', 'BASIC_EC_', 'ECCHECK_', 'CONCORD_', 'MEGATRON_HUGEPAGE_'))}})
+            ('GEMINI_', 'NCCL_', 'CKPT_', 'FI_', 'EC_BENCH_', 'BASIC_EC_', 'ECCHECK_', 'CONCORD_', 'MEGATRON_HUGEPAGE_'))}})
     child = subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     sampler = MemorySampler(directory, checkpoint, args.gpus, args.memory_sample_interval) if args.profile_resources else None
@@ -160,9 +174,9 @@ def main():
             state['checkpoint_file_count'] = len(files)
             state['checkpoint_bytes'] = sum(p.stat().st_size for p in files)
             if not args.keep_checkpoints:
-                allowed = (Path(CHECKPOINT_ROOT) / args.run_id).resolve()
+                allowed = (Path(checkpoint_root(args.platform)) / args.run_id).resolve()
                 resolved = checkpoint.resolve()
-                if (allowed != Path(CHECKPOINT_ROOT) / args.run_id or checkpoint.is_symlink()
+                if (allowed != Path(checkpoint_root(args.platform)) / args.run_id or checkpoint.is_symlink()
                         or resolved == allowed or not resolved.is_relative_to(allowed)):
                     raise RuntimeError(f'Unsafe benchmark checkpoint cleanup target: {resolved}')
                 shutil.rmtree(checkpoint)

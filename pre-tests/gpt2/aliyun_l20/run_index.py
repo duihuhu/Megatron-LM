@@ -41,6 +41,17 @@ def write_index(directory, plan, status, publish_root=False):
             if result.get('encoding_cpu'):
                 row['save_rs_util_pct'] = result['encoding_cpu']['rs_pool_utilization_pct']
                 row['save_xor_util_pct'] = result['encoding_cpu']['xor_pool_utilization_pct']
+            if result.get('process_cpu'):
+                for name in ('train', 'checkpoint', 'cycle'):
+                    value = result['process_cpu']['phases'].get(name)
+                    if value:
+                        row[name + '_process_cpu_pct'] = value['cluster_utilization_pct']
+                        if name == 'checkpoint':
+                            row['checkpoint_cluster_cpu_core_s'] = value['cluster_cpu_core_s_mean']
+            if result.get('recovery_process_cpu'):
+                value = result['recovery_process_cpu']
+                row['recovery_cluster_cpu_core_s'] = value['cluster_cpu_core_s_mean']
+                row['recovery_cpu_wall_s'] = value['cluster_wall_s_mean']
             if result['host_memory']['worst_node_peak_before_write_bytes'] is not None:
                 row['save_peak_gib'] = result['host_memory']['worst_node_peak_before_write_bytes'] / 2**30
             hw = result.get('hardware_recovery')
@@ -58,13 +69,23 @@ def write_index(directory, plan, status, publish_root=False):
               'save_cycle_s', 'save_service_s', 'save_peak_gib', 'hw_cycle_s', 'hw_peak_gib',
               'hw_cpu_core_s', 'hw_runs_completed', 'path', 'log', 'summary']
     fields += ['save_rs_util_pct', 'save_xor_util_pct', 'hw_rs_util_pct', 'hw_xor_util_pct']
+    fields += ['train_process_cpu_pct', 'checkpoint_process_cpu_pct', 'cycle_process_cpu_pct']
+    fields += ['checkpoint_cluster_cpu_core_s', 'recovery_cluster_cpu_core_s', 'recovery_cpu_wall_s']
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=fields)
     writer.writeheader()
     writer.writerows(rows)
     atomic(directory / 'index.csv', output.getvalue())
-    text = ['# Aliyun EC save / HW experiment index', '', f'Updated: {stamp}', '',
-            'Sequence 1024 · vocabulary 50257 · micro-batch 4 · TP8 / PP4 / DP1 · 32 L20 GPUs.',
+    aws = plan.get('cluster', {}).get('platform') == 'aws-p4d'
+    hardware = 'AWS p4d / A100' if aws else 'Aliyun L20'
+    model = next(iter(plan.get('model_configurations', {}).values()), {})
+    description = (f"Sequence {model.get('seq_length', 1024)} · vocabulary {model.get('vocab_size', 50257)} · "
+                   f"micro-batch {model.get('micro_batch', 4)} · global batch {model.get('global_batch', 32)} · "
+                   f"{model.get('precision', 'bf16')} · TP{model.get('tensor_parallel', 8)} / "
+                   f"PP{model.get('pipeline_parallel', 4)} / DP{model.get('data_parallel', 1)} · "
+                   f"{model.get('world_size', 32)} GPUs ({hardware}).")
+    text = [f'# {hardware} EC save / HW experiment index', '', f'Updated: {stamp}', '',
+            description,
             ('Each case writes once, then simulates node-0 state loss and repeats in-process recovery.'
              if save_hw else 'Save-only cases; checkpoint files are written once per case.'),
             'HW results exclude the first recovery cycle. Memory peaks are sampled, with checkpoint mappings excluded.', '',
@@ -76,11 +97,25 @@ def write_index(directory, plan, status, publish_root=False):
                     f"{number('save_cycle_s')} | {number('hw_cycle_s')} | {number('save_peak_gib')} / {number('hw_peak_gib')} | "
                     f"{number('save_rs_util_pct')} / {number('hw_rs_util_pct')} | "
                     f"[live log]({row['log']}) · [summary]({row['summary']}) |")
+    cpu_rows = [row for row in rows if 'cycle_process_cpu_pct' in row]
+    if cpu_rows:
+        text += ['', '## Whole-process CPU utilization', '',
+                 'All training-rank threads, normalized to assigned logical CPUs and full phase duration. '
+                 'These percentages include idle time and differ from active coding-pool utilization.', '',
+                 '| Model | Scheme / variant | Train % | Checkpoint % | Cycle % | Raw phase CPU times |',
+                 '| --- | --- | ---: | ---: | ---: | --- |']
+        for row in cpu_rows:
+            cpu_number = lambda key: f'{row[key]:.2f}' if row.get(key) is not None else '—'
+            text.append(f"| {row['model']} | {row['scheme']} / {row['variant']} | "
+                        f"{cpu_number('train_process_cpu_pct')} | {cpu_number('checkpoint_process_cpu_pct')} | "
+                        f"{cpu_number('cycle_process_cpu_pct')} | [CSV]({row['path']}/process-cpu.csv) |")
     atomic(directory / 'INDEX.md', '\n'.join(text)+'\n')
     if publish_root:
         entries = sorted(p for p in directory.parent.iterdir() if p.is_dir() and (p / 'INDEX.md').exists())
-        lines = ['# Aliyun EC experiment index', '', '[Combined results and allocation policies](RESULTS.md)', '', f'Current run: [{directory.name}]({directory.name}/INDEX.md)', '',
+        lines = [f'# {hardware} EC experiment index', '', f'Current run: [{directory.name}]({directory.name}/INDEX.md)', '',
                  f'Updated: {stamp}', '', '| Run | Status | Index |', '| --- | --- | --- |']
+        if (directory.parent / 'RESULTS.md').exists():
+            lines[2:2] = ['[Combined results and allocation policies](RESULTS.md)', '']
         for entry in entries:
             state_path = entry / 'status.json'
             value = json.loads(state_path.read_text()).get('status', 'unknown') if state_path.exists() else 'unknown'
